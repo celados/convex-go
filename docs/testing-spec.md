@@ -3,148 +3,139 @@ type: Spec
 title: Testing, Fuzzing & Concurrency Stress Verification Specification
 description: >
   Five-layer verification strategy covering cross-implementation golden wire vectors,
-  Go native fuzzing, stateful state-machine property tests, Go testing/synctest deterministic
-  concurrency fault injection, and real-WebSocket -race chaos stress testing.
+  Go native fuzzing, stateful Session reducer property model-checking, Go testing/synctest
+  deterministic fault injection (including IgnoreCtxBlockedWrite), and protocol-validating
+  real-WebSocket -race chaos stress testing.
 status: draft
-version: 0.1
+version: 0.2
 generated:
   by: antigravity/gemini-pro-orchestrator-neon
-  at: 2026-12-03T14:30:00Z
+  at: 2026-12-03T14:50:00Z
 ---
 
 # Testing, Fuzzing & Concurrency Stress Verification Specification
 
-Correctness of `convex-go` depends on two orthogonal guarantees: (1) byte-exact wire compatibility with Convex's sync protocol, and (2) deadlock-free, race-free concurrency under reconnects, slow consumers, and cancellation storms. Verification is structured into five layers.
+Correctness of `convex-go` depends on (1) exact wire compatibility with Convex's sync protocol, and (2) deadlock-free, race-free concurrency under reconnects, auth transitions, slow consumers, and cancellation storms. Verification spans five layers.
 
 ## 1. Layer 1 — Protocol Golden Vectors & Native Go Fuzzing (`internal/protocol`)
 
 ### 1.1 Cross-Implementation Golden JSON Vectors
-Verify exact round-trip and decode/encode parity against `convex-rs@0.11.1` and `convex-backend`:
+Verify exact encode/decode parity against `convex-rs@0.11.1` and `convex-backend`:
 - **Convex `Value` Matrix**:
-  - `Null`, `Boolean` (`true`/`false`), `String` (empty, unicode, escaped), `Bytes` (empty, binary all-byte `0x00..0xFF`).
-  - `Int64` boundaries: `0`, `1`, `-1`, `math.MaxInt64`, `math.MinInt64`, verifying 8-byte little-endian base64 `$integer`.
-  - `Float64` regular vs special: `+0.0` as JSON `0`, `-0.0` as `$float` (`AAAAAAAAAIA=`), `NaN`, `+Inf`, `-Inf`, subnormals, `math.MaxFloat64`, `math.SmallestNonzeroFloat64`.
-  - Invalid `$float` rejection: finite normal/subnormal/`+0.0` encoded inside `{"$float": ...}`, wrong decoded byte lengths (`!= 8`), non-string `$float`/`$integer`/`$bytes`.
-  - Rejection of legacy `{"$set": ...}` and `{"$map": ...}`.
-  - Acceptance of unknown single-key objects (e.g., `{"$unknown": 1}`) as normal `Object`.
-  - Rejection of invalid outbound object field names (`$foo`, control chars, non-ASCII, length `> 1024`).
-  - Trailing JSON tokens rejection, malformed JSON numbers, arbitrary-precision unrepresentable floats.
-  - `Value.Equal` IEEE `total_cmp` semantics: `-0.0 != +0.0`, `NaN == NaN` (same bit pattern), `Int64(1) != Float64(1)`.
+  - `Null`, `Boolean`, `String` (including invalid UTF-8 rejection and `SetEscapeHTML(false)` check for `<`, `>`, `&`), `Bytes` (empty and full `0x00..0xFF`).
+  - `Int64` boundaries (`0`, `1`, `-1`, `math.MaxInt64`, `math.MinInt64`), 8-byte little-endian base64 `$integer`.
+  - `Float64`: `+0.0` as JSON `0`, `-0.0` as `$float` (`AAAAAAAAAIA=`), `NaN` bit patterns preserved without canonicalization, `+Inf`, `-Inf`, subnormals, `math.MaxFloat64`. Note: golden comparisons for finite floats compare semantics + round-trip (`strconv.FormatFloat(..., 'g', -1, 64)`), whereas integer/string/structural JSON compares exact bytes.
+  - `$float` decoding: accept `-0.0`, `+0.0`, `NaN`, `+Inf`, `-Inf`; reject finite normal/subnormal values, wrong byte lengths (`!= 8`), and non-string `$float`/`$integer`/`$bytes`.
+  - Rejection of `{"$set": ...}` and `{"$map": ...}`; acceptance of unknown single-key objects (e.g., `{"$unknown": 1}`) as normal `Object`; RFC 8259 last-wins on duplicate object keys.
+  - Rejection of invalid outbound field names (`$foo`, control chars, non-ASCII, `> 1024` bytes) and `Args` rejection of bare `int64`, `uint64`, `uint`, named `int64` types (`type UserID int64`, `time.Duration`), structs, and `int` outside `±(2^53-1)` alongside acceptance of `uint8`/`uint16`/`uint32`.
+  - `Value.Equal` via `math.Float64bits(a) == math.Float64bits(b)`: `-0.0 != +0.0`, matching `NaN == NaN`, distinct `Int64(1)` vs `Float64(1)`.
 - **Timestamp Matrix**:
-  - `0`, `1`, `math.MaxInt64`, rejection of `> math.MaxInt64`, rejection of base64 lengths `!= 8`.
-  - Explicit distinction test proving `Transition.serverTs` decodes from JSON integer `int64` while `StateVersion.ts` and `MutationResponse.ts` decode from 8-byte LE base64.
-- **`ClientMessage` Golden Vectors**:
-  - `Connect` (with and without `maxObservedTimestamp`).
-  - `ModifyQuerySet` (`Add` with 1-element `args` array + optional `journal`/`componentPath`; `Remove`).
-  - `Mutation` and `Action`.
-  - `Authenticate` for `User`, `None`, `Admin` (without `acting_as`), and `Admin` with `acting_as` verifying exact `"acting_as"` key, flattened `CustomClaims`, preserved empty strings, omitted nil fields, `issuer|subject` normalization, and reserved-key collision rejection.
-- **`ServerMessage` Golden Vectors**:
-  - `Transition` (`QueryUpdated`, `QueryFailed` with absent vs `null` vs typed `errorData`, `QueryRemoved`, `serverTs`, `clientClockSkew`).
-  - `TransitionChunk`.
-  - `MutationResponse` (success + ts, error message only, error with `errorData: null`, error with structured `errorData`).
-  - `ActionResponse` (success, error message, error with `errorData`).
-  - `AuthError` (with and without `baseVersion` and `authUpdateAttempted`), `FatalError`, `Ping`.
+  - `0`, `1`, `math.MaxInt64`, rejection of `> math.MaxInt64` and base64 length `!= 8`.
+  - Verify `Transition.serverTs` decodes from JSON integer `int64` while `StateVersion.ts` and `MutationResponse.ts` decode from 8-byte LE base64.
+- **`ClientMessage` & `ServerMessage` Golden Vectors**:
+  - `Connect`, `ModifyQuerySet`, `Mutation`, `Action`, `Authenticate` (`User`, `None`, `Admin` with `acting_as`, flattened `CustomClaims`, preserved empty strings, omitted nil fields, `issuer|subject` normalization, reserved-key collision rejection).
+  - `Transition` (`QueryUpdated`, `QueryFailed` with 3-state `errorData`, `QueryRemoved`, `serverTs`, `clientClockSkew`), `TransitionChunk`, `MutationResponse`, `ActionResponse`, `AuthError`, `FatalError`, `Ping`.
 - **`UdfPath` & `QueryToken` Matrix**:
-  - Canonicalization (`"messages:list"` -> `"messages.js:list"`, `"messages"` -> `"messages.js:default"`, `"dir/sub.js:fn"` -> `"dir/sub.js:fn"`, `".js:fn"` -> `".js.js:fn"` or exact Rust behavior parity).
-  - Invalid paths (leading `/`, `..`, `.`, `//`, `.ts` extension, `""`, `"_"`, `>64` byte segment, invalid chars).
-  - `QueryToken` determinism across map insertion orders and distinction between `Int64(1)` vs `Float64(1.0)`.
+  - Canonicalization and stricter-than-Rust POSIX rejection (`//`, trailing `/`, `.`, `..`, `\`, `.ts`, `""`, `"_"`, `>64` byte segment, invalid chars).
+  - Deterministic `QueryToken` across map key orders and distinction between `Int64(1)` and `Float64(1.0)`.
 
 ### 1.2 Native Go Fuzz Targets
-Run in CI/local verification (`go test -fuzz=... -fuzztime=...`):
-- `FuzzDecodeValue(f *testing.F)`: arbitrary JSON bytes; asserts no panics, and if decode succeeds, re-encode + re-decode produces `Value.Equal`.
-- `FuzzDecodeServerMessage(f *testing.F)`: arbitrary JSON bytes; asserts no panics on malformed fields, missing keys, wrong types.
-- `FuzzParseUdfPath(f *testing.F)`: arbitrary UTF-8/byte strings; asserts no panics and canonical output always parses cleanly as valid.
+- `FuzzDecodeValue(f *testing.F)`: asserts zero panics and decode-encode-decode `Value.Equal` round-trip.
+- `FuzzDecodeServerMessage(f *testing.F)`: asserts zero panics across malformed inputs.
+- `FuzzParseUdfPath(f *testing.F)`: asserts zero panics and valid canonical round-trip.
 
-## 2. Layer 2 — Pure State Machine Unit & Property Tests (`internal/sync`)
+## 2. Layer 2 — Pure `Session` Reducer & `Core` Property Model-Checking (`internal/sync`)
+
+Because `internal/sync.Session` owns BOTH `Core` state AND `connPhase`, `authFence`, `replayBarrier`, `authEpoch`, `backoff` decisions, and the single outbound queue, Layer 2 tests the entire protocol/session state machine deterministically:
 
 ### 2.1 Unit Tests
-- Subscription deduplication (`Subscribe` same `(path, args)` twice returns distinct `SubscriberID`s with shared `QueryID`, emits only one `ModifyQuerySet{Add}`; first `Unsubscribe` emits nothing; last `Unsubscribe` removes `QueryID` from `latestResults` & `remoteQuerySet` and emits `ModifyQuerySet{Remove}`).
-- `Transition` `StartVersionMismatch` returns reconnect error without mutating `remoteVersion`.
-- `Transition` filtering ignores `QueryUpdated` for already-unsubscribed `QueryID`s while still advancing `remoteVersion`.
-- `Value.Equal` prevents spurious changed-query events when server repeats identical `NaN` or object payloads.
-- `MutationResponse` arriving **before** `Transition` waits until `Transition.endVersion.TS >= mutation.TS`; `MutationResponse` arriving **after** a `Transition` already past `mutation.TS` completes immediately!
-- Failed `MutationResponse` and all `ActionResponse` complete immediately regardless of `remoteVersion.TS`.
-- Duplicate `MutationResponse` / `ActionResponse` ignored; `RequestType` mismatch triggers reconnect.
-- `RebuildForReconnect` matrix:
-  - Resets `remoteVersion` to `{0,0,0}`, `identityVersion`, `querySetVersion`, preserves `latestResults` until first post-reconnect `Transition`.
-  - Emits `Authenticate` only when auth != `NoToken`.
-  - Fails pre-`authChangedAt` incomplete requests with `"Authentication changed before the request completed"`.
-  - Fails `sent=true` Actions with `"Connection lost while action was in flight"`, replays `sent=false` Actions and ALL ongoing Mutations in ascending `requestID` order strictly after `Authenticate` and `ModifyQuerySet`.
-  - `User@0 -> None@1 -> Admin@2 -> AdminActingAs@3` connected sequence matches upstream `convex-rs` / `convex-elixir`.
+- Subscription deduplication, refcount cleanup, decoupled `SubscriberID` (`uint64`) vs compactly reassigned wire `QueryID` (`uint32`) across reconnects.
+- Cross-identity cache protection (H3): switching `SetAuth(B)` or falling back to anonymous clears `latestResults`; `Subscribe`/`Query` never serves stale User A cache to User B.
+- `StartVersionMismatch` reconnect trigger; `Transition` ignores unsubscribed `QueryID`s; `Value.Equal` suppresses duplicate NaN/value diffs.
+- `replayBarrier` (H4): identity-only `Transition{0,0 -> 0,1, ts>=T}` before `QuerySet` reaches `1` MUST NOT unblock waiting Mutations or emit `WatchAll` snapshots; unblocks immediately once `{qs:1, id:1}` arrives.
+- `MutationResponse` before AND after `Transition`, duplicate responses, `RequestType` mismatch, `uint32` `requestId` session rotation boundary.
+- `authFence` (C1): `BeginAuthResolution(true)` -> User A frames before fence flush first -> `Authenticate(None)` -> User B frames held at fence -> `ResolveAuth(tokenB)` inserts `Authenticate(tokenB)` before User B frames with contiguous `identityVersion`.
+- `OnDisconnect` / `Replay` split (H7): `OnDisconnect` immediately fails sent `Action`s and prior-epoch requests without waiting for dial; `Replay` fails requests whose epoch changed during failed `AuthFetcher` (returning `*AuthChangedError` wrapping `ErrAuthChangedBeforeSend`), keeping completed Mutations from earlier epochs silently awaiting `replayBarrier` without re-sending them under the wrong identity!
+- `consecutiveAuthErrors >= 3` static auth failure (`ErrAuthFailed`) without `backoff.Reset()`.
 
-### 2.2 Stateful Randomized Property Test (`TestCoreStateMachineProperties`)
-Run deterministic seeded random traces (e.g., 200 seeds × 250 steps) against a reference model:
-- Randomly interleave `Subscribe`, `Unsubscribe`, `PrepareMutation`, `PrepareAction`, `MarkRequestSent`, `SetAuth`, valid/stale `Transition`, `MutationResponse`, `ActionResponse`, `AuthError`, and `RebuildForReconnect`.
-- Assert invariants at EVERY step:
-  - `QuerySetVersion` and `IdentityVersion` strictly consecutive (`base -> base+1`) per session, reset cleanly on reconnect.
-  - `maxObservedTimestamp` is monotonically non-decreasing across the entire client lifetime.
-  - No subscriber ever sees a `QueryID` result after unsubscribing all subscribers for that query.
-  - A `sent=true` `Action` is NEVER re-emitted on `RebuildForReconnect`.
-  - Completed `Mutation`s are never notified before `remoteVersion.TS >= commitTS`, and always notified once `remoteVersion.TS >= commitTS`.
-  - Outbox ordering invariant on every reconnect: `[Authenticate?] -> [ModifyQuerySet] -> [Requests sorted by ascending RequestID]`.
+### 2.2 Stateful Randomized Property Model-Checker (`TestSessionReducerProperties`)
+Run 300 seeded traces × 300 steps over `Session.Step(ev)` against an independent oracle:
+- Randomly interleave `Subscribe`, `Unsubscribe`, `PrepareMutation`, `PrepareAction`, `MarkRequestSent`, `SetAuth`, `SetAuthFetcher`, `DialConnected`, `DialFailed`, `DialTimeout`, `AuthFetched(ok/err/timeout)`, `Transition` (including identity-only & stale-version), `MutationResponse`, `ActionResponse`, `AuthError`, `InactivityTimeout`, `DrainComplete`, `BackoffFired`, and cancel-before-handoff.
+- Assert invariants after EVERY step:
+  - Per connection: first business frame never precedes `Connect` or resolved `Authenticate`; `ModifyQuerySet.baseVersion` and `Authenticate.baseVersion` are strictly contiguous (`0, 1, 2, ...`).
+  - Every `Mutation`/`Action` observed on the wire carries the exact `authEpoch` under which it was created; no `sent=true` `Action` ever replays.
+  - `maxObservedTimestamp` is monotonically non-decreasing.
+  - No subscriber ever reads a result generated under a different `authEpoch`.
+  - No Mutation notifies completion while `replayBarrierActive` or `remoteVersion.TS < commitTS`.
 
 ## 3. Layer 3 — Deterministic Concurrency & Fault Injection via `testing/synctest`
 
-Using Go's stdlib `testing/synctest` (`synctest.Test(t, func(t *testing.T) { ... })`) with an in-memory `MockTransport` inside `synctest` bubbles (instant virtual time, zero sleep flakiness):
+### 3.1 `testing/synctest` Bubble Rules (H8)
+All Layer 3 tests MUST adhere strictly to Go's `testing/synctest` bubble constraints:
+- Use `MockTransport` backed ONLY by channels created inside the `synctest.Test` bubble (NEVER real TCP sockets, `net.Pipe`, or `coder/websocket`).
+- Never rely on `sync.Mutex` contention as a durable blocking point inside `synctest` (channel sends/receives, `select`, `time.Timer`, `sync.WaitGroup` are durably blocking).
+- Never create channels or contexts outside `synctest.Test` and pass them into the bubble.
+- Inject deterministic RNG (`func() float64`) for backoff jitter.
+- Rely on `synctest.Test` automatic exit deadlock/durable-block verification (plus `internalWG` completion) to catch any leaked internal goroutines.
 
-1. **Inactivity Timeout & Ping Reset**:
-   - Advance virtual time past `29s` with `Ping` frames resetting timer -> connection stays `StateConnected`.
-   - Withhold all server frames for `31s` -> `loop` fires `InactiveServer` reconnect after `inactivityTimeout`.
-2. **Backoff Schedule & Reset**:
-   - Fail `Dial` 5 times consecutively -> verify virtual elapsed times match jittered exponential bounds `[0, min(100ms*2^k, 15s)]`, and reset to `0` failures once a valid server frame arrives.
-3. **Auth Callback Waiting on Reconnect Deadlock Regression** (ported from `convex-rs`):
-   - Install `AuthFetcher` that blocks on `reconnected` signal when `forceRefresh == true`, receives `AuthError` + trailing `Ping`s, reconnects, unblocks `reconnected`, and delivers `Authenticate`. Must never deadlock.
-4. **Stale Connection Isolation** (ported from `convex-rs`):
-   - Server sends `AuthError` immediately followed by a stale `Transition` on `connID = 1`. Assert client reconnects cleanly (`connID = 2`) and ignores stale `Transition` without triggering a double-reconnect.
-5. **Blocked TCP `Write` Blackhole**:
-   - `MockTransport.WriteMessage` blocks until `connCtx.Done()`. Assert caller `Mutation`, `Subscribe`, `inactivityTimeout`, and `Client.Close()` never hang; `CloseNow()` unblocks `writePump` and `Client.Close()` returns promptly.
-6. **Exact `attempted` / `sent` Handoff Race for Actions**:
-   - Subcase A: Action sits in `loop` `outbox` (not handed to `writePump`) when disconnect occurs -> `attempted == false` -> Action MUST be replayed on new connection.
-   - Subcase B: Action was handed to `writePump` and blocked inside `WriteMessage` when disconnect occurs -> `attempted == true` -> Action MUST fail with in-flight error on reconnect and NEVER replay.
-   - Subcase C: Caller `ctx` cancels while Action is still in `outbox` -> Action is removed before hitting `writePump`.
-7. **Auth Barrier & Runtime Fetcher Swap**:
-   - Assert zero business frames reach `MockTransport` before `AuthFetcher` completes on both initial connect and reconnect.
-   - Replace connected `User` token with slow `AuthFetcher` -> assert `Authenticate(None)` is emitted BEFORE `fetcher` resolves, and failing the fetcher continues anonymously without using the old `User` token.
-   - Stale `(connID, authGen)` fetch result completing after `SetAuth` or reconnect is silently discarded.
-8. **Secret Redaction Canary**:
-   - Embed sentinel secrets `SECRET_JWT_CANARY_999` and `SECRET_DEPLOY_KEY_888`. Trigger errors, `fmt.Sprintf("%v/%#v")`, `slog` logs (captured into buffer), and reconnect diagnostics. Assert zero appearances of sentinel strings anywhere except explicit `MockTransport` outbound `Authenticate` JSON frames.
+### 3.2 Deterministic Scenarios
+1. **Inactivity Timeout & `Ping` Reset**: 29s with `Ping` stays `StateConnected`; 31s silence triggers `InactiveServer` reconnect.
+2. **Backoff Discipline & Static `AuthError` Storm (H6)**: verify 5 consecutive dial/auth failures follow exponential schedule; verify `AuthError`, `FatalError`, and `Ping` do NOT reset backoff; verify `>= 3` static `AuthError`s fail pending requests with `ErrAuthFailed` while continuing capped backoff; verify valid `Transition` resets backoff.
+3. **Dial Timeout & Auth Fetch Timeout (M3)**: hung dial trips `dialTimeout`; hung `AuthFetcher` trips `authFetchTimeout` and falls back to anonymous (`AuthStateFailed`, `authEpoch++`).
+4. **Auth Callback Waiting on Reconnect Deadlock Regression**: `AuthFetcher` blocks on `reconnected` signal on `forceRefresh=true`, survives `AuthError` + trailing `Ping`s, reconnects without deadlock.
+5. **Stale Connection Isolation**: `AuthError` followed by trailing stale `Transition` on `connID=1` is discarded during `PhaseDrainingOldConn` without causing double reconnect.
+6. **Blocked Write & `IgnoreCtxBlockedWrite` (H8)**:
+   - Mock `WriteMessage` completely ignores `connCtx.Done()` and unblocks ONLY when `CloseNow()` is called!
+   - Assert `inactivityTimeout`, `Client.Close()`, and `PhaseDrainingOldConn` complete promptly via `CloseNow()`.
+7. **`writeCh` Handoff & `attempted` Boundary**:
+   - Action in reducer queue (before `writeCh`) canceled by `ctx.Done()` -> removed, never sent.
+   - Action accepted over unbuffered `writeCh` when disconnect occurs -> `attempted == true` -> fails immediately at `OnDisconnect` without waiting for next dial, never replayed.
+8. **Auth Fence & Runtime Fetcher Swap**:
+   - Queue `[MutationA1]` before slow write, call `SetAuthFetcher(fB)`, queue `[MutationB2]` -> assert exact wire sequence `MutationA1 -> Authenticate(None) -> Authenticate(B) -> MutationB2`, with `identityVersion` strictly sequential.
+   - Failing `fB` fails `MutationB2`? No: `MutationB2` created during `PhaseResolvingAuth` when `fB` fails must fail with `ErrAuthChangedBeforeSend` (`authEpoch` incremented on fallback!) rather than silently running anonymously! (Verify explicitly in reducer + synctest!)
+9. **`Close()` Under Blocking/Self-Closing User `AuthFetcher` (H1)**:
+   - `AuthFetcher` calls `client.Close()` directly from inside callback -> `Close()` completes with zero deadlock.
+   - `AuthFetcher` ignores `fetchCtx` and blocks on an external channel released after `Close()` returns -> `Close()` returns promptly without waiting on user callback.
+10. **Full-Suite Secret Redaction Canary (M5)**:
+    - Embed `SECRET_JWT_CANARY_999` and `SECRET_DEPLOY_KEY_888` in tokens, `AuthFetcher` returned errors (`errors.New("http 401: SECRET_JWT_CANARY_999")`), and panic values. Scan ALL captured `slog` output, returned errors, and `%v/%#v` stringifications across the run; assert zero canary occurrences outside explicit `MockTransport` outbound `Authenticate` frames.
 
 ## 4. Layer 4 — Real WebSocket Integration & `-race` Chaos Stress Suite
 
-### 4.1 Process-Local `FakeConvexServer` (`internal/testutil`)
-Real loopback HTTP + `coder/websocket` server (`httptest.NewServer`) capable of:
-- Recording every client session, `connectionCount`, `sessionId`, `Convex-Client` header, executed `Mutation`/`Action` `requestId`s (detecting duplicate Action execution bugs!), and `ModifyQuerySet` versions.
-- Injecting programmable faults: abrupt TCP `net.Conn` reset, WS close frames, slow/stalled client reads/writes, `AuthError`, `FatalError`, out-of-order `Transition` vs `MutationResponse`, and multi-query atomic `Transition` batches.
+### 4.1 Protocol-Validating `FakeConvexServer` (`internal/testutil`)
+Real loopback HTTP + `coder/websocket` server (`httptest.NewServer`) enforcing strict protocol assertions on EVERY received wire frame:
+- Asserts `Convex-Client` header present; sends optional deprecation headers; verifies `Connect` is first frame with persistent `sessionId` and monotonically increasing `connectionCount`.
+- Validates `ModifyQuerySet` and `Authenticate` `baseVersion` contiguity (`0, 1, 2, ...`).
+- Tracks executed `(sessionId, requestId)` pairs: deduplicates `Mutation`s per Convex server semantics, and **fails the test immediately if any `Action` `requestId` is ever received/executed more than once**!
+- Records the active wire identity on every executed query/mutation/action so tests assert zero cross-identity leaks.
+- Supports programmable fault injection:
+  - Abrupt TCP reset (`Hijack` + `Close`)
+  - WebSocket close frames
+  - `> 1 MiB` `Transition` payloads (validating `SetReadLimit`, H2)
+  - Identity-only `Transition` (`{qs:0, id:0 -> qs:0, id:1}`) ahead of `MQS` `Transition` (validating `replayBarrier`, H4)
+  - Out-of-order `Transition` vs `MutationResponse`
+  - `AuthError` and `FatalError` frames.
 
 ### 4.2 Mandatory `-race` Chaos & Backpressure Stress Tests (`go test -race -count=1 ./...`)
 - **`TestChaosConcurrentHammer`**:
+  - Uses deterministic `seed` (logged at test start; overridable via env var; exports recent wire frame trace on failure for exact reproduction).
   - Baseline goroutine count recorded via `runtime.NumGoroutine()`.
-  - Launch `64` concurrent worker goroutines (`-short` / default: `2s` hammer; `-tags=stress`: `15s` hammer) concurrently performing:
-    - `Query` (with random short `ctx` timeouts causing frequent mid-flight cancellations)
-    - `Mutation` (asserting linearizable visibility: once `Mutation` returns `nil`, every subsequent `WatchAll` snapshot observed from that point has `ts >= commitTS`)
-    - `Action` (server asserts NO `requestId` is ever executed twice across reconnects!)
-    - `Subscribe` / `Next` / `Close` churn (same and distinct query args)
-    - `WatchAll` consumers verifying per-snapshot multi-query consistency (paired queries updated in same `Transition` always match)
-    - `SetAuth` / `ClearAuth` / `SetAdminAuth` / `SetAuthFetcher` rotations
-  - Simultaneously, a chaos goroutine injects forced TCP drops, `AuthError`s, `Ping` floods, and out-of-order server transitions every `50–150ms`.
-  - After hammer completes, stop fault injection, wait for final convergence check (all active subscriptions settle on authoritative server state), call `client.Close()`, and assert:
-    - Zero data races (`-race`).
-    - Zero deadlocks (bounded test deadline).
-    - Zero Action duplicate executions.
-    - Zero leaked goroutines (`runtime.NumGoroutine()` returns to baseline within bounded poll window, dumping stacks on failure).
+  - 64 concurrent worker goroutines (`2s` default, `15s` under `-tags=stress`) executing mixed `Query` (with short canceling `ctx`s), `Mutation` (verifying linearizable state visibility after return), `Action` (verifying at-most-once execution and identity match), `Subscribe`/`Next`/`Close`, `WatchAll` (verifying multi-query atomic consistency), and `SetAuth`/`ClearAuth`/`SetAdminAuth`/`SetAuthFetcher`.
+  - Chaos goroutine injects TCP drops, `AuthError`s, `Ping`s, and out-of-order frames every `50–150ms`.
+  - Stops fault injection, verifies final convergence across active subscribers, calls `client.Close()`, and asserts zero data races (`-race`), zero deadlocks, zero protocol errors on `FakeConvexServer`, and zero leaked goroutines.
 - **`TestSlowConsumerBackpressure`**:
-  - Start 10 subscribers: 2 intentionally stall without calling `Next` while server blasts 2,000 rapid `Transition` frames (`counter: 1..2000`), alongside 8 fast subscribers and concurrent `Mutation` calls.
-  - Assert: fast subscribers and `Mutation`s suffer no head-of-line blocking, memory stays bounded (no unbounded slice/channel buffering per subscriber), and once slow subscribers resume calling `Next`, they receive the latest value `2000` without panic or lost wakeup.
+  - 2 stalled subscribers + 8 fast subscribers + concurrent mutations while server pushes 2,000 rapid `Transition` frames (`1..2000`).
+  - Asserts zero head-of-line blocking for fast readers/mutations, bounded memory, and coalesced delivery of `2000` upon resume.
+- **`TestLargeTransitionOver1MiB`**:
+  - Delivers `> 1.5 MiB` `Transition` over real `coder/websocket` verifying zero `read limited` disconnect loops.
 - **`TestConcurrentCloseIdempotency`**:
-  - 32 goroutines simultaneously call `client.Close()`, `Subscribe`, `Mutation`, and `sub.Close()` on the same client. Assert zero panics, zero sends on closed channels, zero leaked goroutines.
+  - 32 goroutines simultaneously hammering `Close()`, `Subscribe()`, `Mutation()`, and `sub.Close()`. Zero panics, zero leaks.
 
 ### 4.3 Benchmarks (`go test -bench=. -benchmem`)
 - `BenchmarkEncodeValue` / `BenchmarkDecodeValue`
-- `BenchmarkCoreTransition` (1,000-query active set partial update)
-- `BenchmarkConcurrentMutations` (over real loopback WS)
+- `BenchmarkSessionTransition` (1,000-query active set)
+- `BenchmarkConcurrentMutations` (over loopback WS)
 
 ## 5. Layer 5 — Optional Live Deployment Smoke Test (`//go:build live`)
 
-- Gated behind `//go:build live` and environment variables (`CONVEX_TEST_URL`, optional `CONVEX_TEST_DEPLOY_KEY`).
-- Skipped cleanly if env vars are unset.
-- Exercises live WS handshake, query, mutation, subscription update propagation, and admin `acting_as` with custom claims.
+- Gated behind `//go:build live` and `CONVEX_TEST_URL` (plus optional `CONVEX_TEST_DEPLOY_KEY`).
+- Exercises live WS handshake, query, mutation, subscription reactivity, and admin `acting_as` impersonation with custom claims.

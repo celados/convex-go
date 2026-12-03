@@ -2,129 +2,137 @@
 type: Spec
 title: Concurrency, Lifecycle & Public Go API Specification
 description: >
-  Goroutine topology, single-owner actor loop, closed connection phase state machine,
-  non-blocking outbox & writePump sent-tracking, coalescing mailboxes, context cancellation,
-  and public Go API surface for convex-go.
+  Goroutine topology, pure Session reducer + thin effect loop, complete phase x event
+  transition matrix, single FIFO events channel, unbuffered writeCh sent-tracking,
+  non-blocking Close(), coalescing mailboxes, and public Go API surface for convex-go.
 status: draft
-version: 0.1
+version: 0.2
 generated:
   by: antigravity/gemini-pro-orchestrator-neon
-  at: 2026-12-03T14:30:00Z
+  at: 2026-12-03T14:50:00Z
 ---
 
 # Concurrency, Lifecycle & Public Go API Specification
 
-This specification defines the concurrency model, synchronization invariants, backpressure behavior, shutdown semantics, and idiomatic Go API of `convex-go`.
+This specification defines the concurrency model, synchronization invariants, complete `(phase × event)` transition matrix, backpressure behavior, shutdown semantics, and idiomatic Go API of `convex-go`.
 
-## 1. Goroutine Topology & Single-Owner Invariant
+## 1. Goroutine Topology, Hard Send Invariant & Thin Effect Loop
 
-The client eliminates mutex-spaghetti and lock-inversion deadlocks by strictly isolating all protocol state to **one owner goroutine (`loop`)** and communicating with I/O pumps over typed channels:
+All protocol state, `connPhase`, `connID`, `authGen`, `authEpoch`, `authFence`, `replayBarrier`, `backoff` policy, and the single outbound queue live inside the pure synchronous reducer `internal/sync.Session`. The `loop` goroutine inside `Client` is a thin, non-blocking effect runner owning timers, channels, mailboxes, and waiter maps:
 
 - **`loop` goroutine (1 per `Client`)**:
-  - **Lifetime**: Started in `NewClient`; exits only on `Client.Close()` (or root context? Note: `NewClient(ctx, ...)` uses `ctx` ONLY for initial readiness/construction if desired OR does `Client` outlive the dial `ctx`? Specify clearly: `NewClient(ctx, url, opts...)` creates an independent internal `rootCtx, cancelRoot` canceled by `Client.Close()`, and `ctx` passed to `NewClient` bounds initial setup / optional `WithWaitConnected` if ever added, NOT the long-lived background worker — wait: check standard Go practice! In Go, passing a 5s timeout `ctx` to `NewClient(ctx, url)` is common, so binding the client's lifetime to `ctx` would unexpectedly kill the client after 5s! Therefore `NewClient(ctx, ...)` MUST validate config synchronously (or respect `ctx` only if waiting, returning quickly after spawning `loop`), while `Client` lifetime is owned explicitly by `Client.Close()` via `rootCtx, cancelRoot`!).
-  - **Owned State (no locks needed inside `loop`)**: `sync.Core`, `phase connPhase`, `connID uint64`, `authGen uint64`, `authSource`, `desiredAuthResolved`, `backoff`, `outbox []*outboundFrame`, `pendingFrames []*outboundFrame` (frames handed to active `writePump` for `attempted` scan on disconnect), `waiters map[uint32]requestWaiter`, `subs map[SubscriberID]*Subscription`, `watchAlls map[uint64]*WatchAllSubscription`, `connWatches map[uint64]*ConnectionStateWatch`, `lastServerResp`, `inactivityTimer`, `backoffTimer`, `activeTransportConn`.
-  - **Hard Invariant**: `loop` MUST NEVER block on network I/O, user `AuthFetcher` callbacks, `time.Sleep`, or slow subscriber reads.
+  - **Lifetime**: Spawned by `NewClient(deploymentURL, opts...)`; exits solely on `Client.Close()` (via `rootCtx` cancellation). `NewClient` has no `ctx` parameter so caller construction timeouts can never accidentally kill a background client.
+  - **Shutdown Rule (H1)**: Upon exit, `loop` closes `c.loopDone`. `loop` NEVER calls `internalWG.Wait()`.
+  - **Hard Non-Blocking Invariant**: `loop` MUST NEVER block on network I/O, `AuthFetcher` callbacks, `time.Sleep`, `internalWG.Wait()`, or subscriber mailbox reads.
 
-- **`connPump` / `dialAndReadPump` goroutine (at most 1 active connection generation)**:
-  - **Lifetime**: Created per connection attempt (`connCtx, cancelConn`), tracked by `client.wg`, tagged with `connID`.
-  - **Responsibilities**:
-    1. Calls `transport.Dial(connCtx, wsURL, headers, maxObservedTimestamp, lastCloseReason, connectionCount, sessionID)`.
-    2. On dial failure or `Connect` write failure: sends `evConnFailed{connID, err}` to `loop` and exits.
-    3. On dial + `Connect` success: sends `evConnected{connID, conn, warnings}` and spawns paired `writePump(connCtx, connID, conn, writeCh)` (also tracked by `client.wg`), then enters `conn.ReadMessage(connCtx)` loop sending `evServerMessage{connID, msg}` until EOF/error, at which point it sends `evReadExited{connID, err}` and exits.
+- **Single FIFO `events` Channel & Hard Send Invariant (H1, M3)**:
+  - All internal transport events (`evConnected`, `evConnFailed`, `evServerMessage`, `evReadExited`, `evWriteExited`) and `evAuthFetched` flow into `loop` through **one FIFO buffered channel `c.events`** (buffered e.g. `256`). Using a single FIFO channel guarantees `evConnected` is strictly processed before any `evServerMessage` or `evReadExited` from that connection.
+  - **Hard Send Invariant**: Every non-`loop` goroutine sending onto `c.events` MUST guard the send with `select`:
+    ```go
+    select {
+    case c.events <- ev:
+    case <-c.loopDone:
+        return
+    }
+    ```
+    Thus no pump goroutine can ever deadlock against `Client.Close()` while `loop` is shutting down.
 
-- **`writePump` goroutine (paired 1:1 with a connected `conn`)**:
-  - **Lifetime**: Bound to `connCtx`, tracked by `client.wg`, tagged with `connID`.
-  - **Responsibilities**: Loops reading `*outboundFrame` from `writeCh` (or `<-connCtx.Done()`). For each frame:
-    1. Immediately executes `frame.attempted.Store(true)` **before** calling `conn.WriteMessage(connCtx, frame.msg)`.
-    2. Calls `conn.WriteMessage(connCtx, frame.msg)`.
-    3. If `WriteMessage` returns an error (other than pure pre-write cancellation? Wait: because `attempted.Store(true)` already ran before `WriteMessage`, any write failure — including mid-write or context-cancel race during write — conservatively counts as attempted, matching `convex-rs` `mark_request_sent` contract), sends `evWriteExited{connID, err}` and exits.
-    4. When `writeCh` is closed or `connCtx.Done()` fires while idle between frames, sends `evWriteExited{connID, nil}` and exits.
+- **`dialAndReadPump` goroutine (at most 1 per active `connID`)**:
+  - Tracked by `c.internalWG` (`Add(1)` before spawn, `defer c.internalWG.Done()`), bound to `connCtx`.
+  - Dials WebSocket with `dialer.Dial(connCtx, ...)` (setting `SetReadLimit(cfg.MaxMessageBytes)` and writing `Connect` using `connCtx`).
+  - On dial/handshake failure: sends `evConnFailed{connID, reason}` via guarded send and exits.
+  - On success: creates unbuffered `writeCh := make(chan *outboundFrame)`, spawns `writePump` (`c.internalWG.Add(1)` before returning `evConnected`), sends `evConnected{connID, conn, writeCh, deprecationWarnings}` via guarded send, and loops calling `conn.ReadMessage(connCtx)`. Each decoded frame is sent as `evServerMessage{connID, msg}` via guarded send; on read error/EOF, sends `evReadExited{connID, reason}` and exits.
 
-- **`authFetcher` goroutine (at most 1 current `(connID, authGen)`)**:
-  - **Lifetime**: Spawned on demand when `authSource` is dynamic fetcher; bound to `fetchCtx` (canceled on `Close()`, reconnect, or `SetAuth*` source replacement); tracked by `client.wg`.
-  - **Responsibilities**: Calls user `fetcher(fetchCtx, forceRefresh)` inside `defer recover()` panic handler, normalizes errors/panics/invalid tokens to an explicit failure outcome, and sends `evAuthFetched{connID, authGen, result}` back to `loop`.
+- **`writePump` goroutine (paired 1:1 with connected `connID`)**:
+  - Tracked by `c.internalWG`, bound to `connCtx`.
+  - Reads `*outboundFrame` from unbuffered `writeCh` until `writeCh` closes or `<-connCtx.Done()`.
+  - For each received frame:
+    1. Immediately sets `frame.attempted.Store(true)` **before** invoking `conn.WriteMessage(connCtx, frame.msg)`.
+    2. Calls `conn.WriteMessage(connCtx, frame.msg)` (using `connCtx` only; never per-frame timeout contexts).
+    3. On write error: sends `evWriteExited{connID, err}` via guarded send and exits.
+    4. On clean close (`writeCh` closed or `connCtx.Done()` between writes): sends `evWriteExited{connID, nil}` via guarded send and exits.
 
-## 2. Closed Connection Phase State Machine (`connPhase`)
+- **`authFetcher` goroutine (on-demand per `(connID, authGen)`)**:
+  - **Excluded from `c.internalWG` (H1)**: Because `AuthFetcher` executes arbitrary user code (which might ignore `ctx` or even call `c.Close()`), `authFetcher` goroutines are **NOT** added to `c.internalWG`. Instead, they receive a `fetchCtx` canceled on `Close()`, reconnect, or auth-source change, run inside `defer recover()`, and send `evAuthFetched{connID, authGen, outcome}` via the `<-c.loopDone` guarded select. `Client.Close()` guarantees zero leaked internal goroutines; user callbacks must honor `ctx` to exit promptly.
 
-Inside `loop`, connection lifecycle is an explicit closed enum (Architecture Lens P1):
+## 2. Closed Connection Phase Machine (`connPhase`) & Transition Matrix
 
-- **`PhaseDialing`**:
-  - `dialAndReadPump` is dialing WS and sending `Connect`.
-  - Public `ConnectionState()` = `StateConnecting`.
-  - `outbox`: new business calls are queued in `sync.Core` / `outbox`, NOT dispatched (`writeCh` is `nil`).
-  - Exits to: `PhaseResolvingAuth` (on `evConnected`), `PhaseDrainingOldConn` / `PhaseBackoffWait` (on `evConnFailed`), `PhaseClosed` (on `Close()`).
+`internal/sync.Session` owns `phase connPhase` as a closed 6-state enum:
+`PhaseDialing`, `PhaseResolvingAuth`, `PhaseConnected`, `PhaseDrainingOldConn`, `PhaseBackoffWait`, `PhaseClosed`.
 
-- **`PhaseResolvingAuth`**:
-  - Transport is connected; waiting for static auth decision or `evAuthFetched{connID, authGen}` before releasing business traffic.
-  - Public `ConnectionState()` = `StateConnecting`.
-  - **Auth Barrier**: While in `PhaseResolvingAuth`, `writePump` is ONLY allowed to receive `Authenticate` frames (never `ModifyQuerySet`, `Mutation`, or `Action`).
-  - Once auth resolves:
-    1. Either enqueue `Authenticate` (if non-None) OR note anonymous auth.
-    2. If entering from initial/reconnect handshake: build replay (`RebuildForReconnect` / flush initial `ModifyQuerySet` + pending requests) strictly after `Authenticate`.
-    3. If entering from runtime `SetAuthFetcher` while already connected: `Authenticate(None)` was emitted on entry to `PhaseResolvingAuth`; upon fetch completion, emit new `Authenticate` (if non-None) and flush queued business frames.
-    4. Transition to `PhaseConnected` and emit `StateConnected`.
-  - Exits to: `PhaseConnected`, `PhaseDrainingOldConn` (on transport failure / protocol error / `AuthError`), `PhaseClosed`.
+### 2.1 Complete `(phase × event)` Behavior Specification (M3)
 
-- **`PhaseConnected`**:
-  - Auth barrier passed; `writeCh` is active whenever `len(outbox) > 0`.
-  - Public `ConnectionState()` = `StateConnected`.
-  - Runtime `SetAuth` / `SetAdminAuth` emits `Authenticate` immediately inline and advances `authChangedAt` while remaining `PhaseConnected`.
-  - Runtime `SetAuthFetcher`: atomically replaces auth source, emits `Authenticate(None)` (if previous active token was non-None, or unconditionally? Specify: if previous active token != `NoToken`, emit `Authenticate(None)` and increment `identityVersion` & `authChangedAt`), transitions to `PhaseResolvingAuth` (`StateConnecting`) to fetch `forceRefresh=false`, ensuring no business call rides the revoked credential!
-  - Exits to: `PhaseResolvingAuth` (on runtime `SetAuthFetcher`), `PhaseDrainingOldConn` (on `evReadExited`, `evWriteExited`, inactivity timeout, or `sync.Core` `ErrReconnect`), `PhaseClosed`.
+- **`PhaseDialing`** (`ConnectionState = StateConnecting`, `dialTimer` armed to `dialTimeout`):
+  - `evConnected{connID}` (matching current `connID`): stop `dialTimer`; advance into `PhaseResolvingAuth`, start `authFetch` (if fetcher) or resolve static token immediately (`Replay`). Note: `lastServerResponse` is initialized at `evConnected`, and inactivity timer runs.
+  - `evConnFailed{connID}` or `evDialTimeout{connID}`: stop `dialTimer`; transition directly to `PhaseBackoffWait` (no active `writePump`/`readPump` to drain); compute backoff delay and arm `backoffTimer`.
+  - `cmdSubscribe` / `cmdUnsubscribe` / `cmdMutation` / `cmdAction`: mutate `Core` state immediately; queued business messages stay in `Session` outbox until `Replay` regenerates canonical session messages after auth resolves.
+  - `cmdSetAuth` / `cmdSetAdminAuth` / `cmdSetAuthFetcher`: atomically replace desired auth source, increment `authEpoch`, clear `latestResults`, fail incomplete requests from prior `authEpoch` (with `ErrAuthChangedBeforeSend`), emit `AuthState`. Remain in `PhaseDialing`.
+  - `cmdClose`: cancel `connCtx`, transition to `PhaseClosed`.
 
-- **`PhaseDrainingOldConn`**:
-  - Entered whenever an active connection must be torn down before scheduling backoff/reconnect.
-  - Immediately cancels `connCtx`, calls `conn.CloseNow()` (non-blocking force close of underlying socket so any blocked `Read` or `Write` unblocks immediately!), emits `StateConnecting`, and increments `connID++` **only when entering backoff/new dial** OR tracks `drainingConnID` vs wait flags `readExited && writeExited`!
-  - **Critical ordering detail**: Let us make draining crisp and race-free:
-    - Maintain per-connection flags `readActive bool`, `writeActive bool` inside `loop`.
-    - When tearing down `c.connID`, `loop` sets `c.phase = PhaseDrainingOldConn`, captures `pendingReason`, cancels `connCtx`, calls `conn.CloseNow()`, closes `writeCh` (so `writePump` exits if idle), and continues processing `Close()`, API calls, and `evReadExited`/`evWriteExited` for `c.connID` without blocking.
-    - Any `evServerMessage{connID == c.connID}` arriving during `PhaseDrainingOldConn` is discarded (stale messages after `AuthError`/disconnect MUST NOT touch `sync.Core`).
-    - The moment `!readActive && !writeActive`:
-      1. Scan `c.pendingFrames` (frames handed to that connection's `writePump`): for every frame with `frame.attempted.Load() == true` that carries a `Mutation`/`Action` `requestID`, call `core.MarkRequestSent(requestID)`. Clear `c.pendingFrames`.
-      2. Drop any unhanded frames remaining in `c.outbox` (since `RebuildForReconnect` will rebuild the canonical reconnect outbox cleanly).
-      3. Transition to `PhaseBackoffWait`, compute `delay := c.backoff.Fail()`, start `backoffTimer` (unless `delay == 0`).
+- **`PhaseResolvingAuth`** (`ConnectionState = StateConnecting`, `authFetchTimer` armed to `authFetchTimeout`, `inactivityTimer` active):
+  - `evAuthFetched{connID, authGen, token}` (matching current `(connID, authGen)`):
+    - Stop `authFetchTimer`.
+    - If fetch succeeded with valid token:
+      - If recovering from prior anonymous fallback, increment `authEpoch` and clear `latestResults`.
+      - If `needsInitialReplay` is true: call `Core.Replay(token, authEpoch)`, set `replayBarrier`, transition to `PhaseConnected` (`StateConnected`), emit `ConnectionEvent`.
+      - If `needsInitialReplay` is false (runtime `SetAuthFetcher` on an already-connected socket): call `Core.ResolveAuth(token)` (inserts `Authenticate(token)` at `authFence` and lowers fence), transition to `PhaseConnected` (`StateConnected`).
+    - If fetch failed / panicked / timed out / invalid token:
+      - Log credential-free diagnostic (`%T` error type only), increment `authEpoch`, clear `latestResults`, set `AuthState = AuthStateFailed`, resolve as `NoToken`.
+      - If `needsInitialReplay`: call `Core.Replay(NoToken, authEpoch)` (which fails any stale-`authEpoch` incomplete requests with `ErrAuthChangedBeforeSend` — NEVER replaying User A's requests anonymously!), transition to `PhaseConnected`.
+      - If `!needsInitialReplay`: call `Core.ResolveAuth(NoToken)` (which lowers `authFence` keeping `Authenticate(None)` already emitted on entry), fail any incomplete requests queued before `authEpoch`, transition to `PhaseConnected`.
+  - `evAuthFetchTimeout{connID, authGen}` (matching current `(connID, authGen)`): cancel `fetchCtx` and execute the exact fetch-failure path above (`NoToken`, `authEpoch++`, `AuthStateFailed`).
+  - `cmdSetAuth` / `cmdSetAdminAuth` (during `PhaseResolvingAuth`):
+    - Cancel `fetchCtx`, increment `authGen` and `authEpoch`, clear `latestResults`, replace desired auth source.
+    - If `needsInitialReplay`: fail prior-epoch incomplete requests and resolve immediately via `Core.Replay(newToken, authEpoch)` -> `PhaseConnected`.
+    - If `!needsInitialReplay`: fail prior-epoch incomplete requests and call `Core.ResolveAuth(newToken)` -> `PhaseConnected`.
+  - `cmdSetAuthFetcher` (during `PhaseResolvingAuth`):
+    - Cancel old `fetchCtx`, increment `authGen` and `authEpoch`, clear `latestResults`, replace fetcher, fail prior-epoch incomplete requests. Notice: if `!needsInitialReplay`, `Authenticate(None)` was ALREADY emitted on entering `PhaseResolvingAuth` and `authFence` is already up, so no duplicate `Authenticate(None)` is needed! Start new `authFetcher(ctx, false)` and reset `authFetchTimer`.
+  - `cmdSubscribe` / `cmdUnsubscribe` / `cmdMutation` / `cmdAction`:
+    - Mutate `Core` immediately; any generated outbound frames are appended behind `authFence` (if `!needsInitialReplay`) or buffered until `Replay` (if `needsInitialReplay`). Never dispatched before auth resolves.
+  - `evServerMessage` (`Ping` updates `lastServerResponse`; `AuthError` / `FatalError` / unexpected `Transition` before replay triggers teardown into `PhaseDrainingOldConn`).
+  - `evReadExited` / `evWriteExited` / `evInactivityTimeout`: enter `PhaseDrainingOldConn`.
+  - `cmdClose`: cancel `connCtx` & `fetchCtx`, close transport, enter `PhaseClosed`.
 
-- **`PhaseBackoffWait`**:
-  - Public `ConnectionState()` = `StateConnecting`.
-  - Waits for `backoffTimer` firing (non-blocking inside `loop`'s `select`), while still serving API calls (`Subscribe`, `Unsubscribe`, `Mutation`, `Action`, `SetAuth*`, `Close()`).
-  - Note on `backoffTimer` reset vs `Close()`: stop timer properly on exit.
-  - When `backoffTimer` fires:
-    - If `authSource` is static: call `core.RebuildForReconnect(staticToken)` immediately OR defer `RebuildForReconnect` until `PhaseResolvingAuth` resolves after dial?
-    - **CRITICAL DESIGN INSIGHT**: If `authSource` is a dynamic `AuthFetcher` (which may call `SetAuth` or wait for network connectivity on `forceRefresh=true`, like in `convex-rs` `test_auth_callback_waiting_on_the_connection_doesnt_deadlock`!), `AuthFetcher` MUST run AFTER dialing (during `PhaseResolvingAuth` after `Connect`), NOT before dialing! Wait: check `convex-rs` test line 177: in `convex-rs`, the callback waits for `reconnected.notified()` which fires AFTER `server.accept()`! So running `AuthFetcher` in `PhaseResolvingAuth` (after `Dial` + `Connect` succeeds) guarantees that a callback waiting on network readiness after reconnect never deadlocks `Dial`! And `core.RebuildForReconnect(authDecision)` runs right when auth resolves in `PhaseResolvingAuth` (Wait: what about `maxObservedTimestamp` needed by `Connect`? `core.MaxObservedTimestamp()` is read right before dialing, while `core.RebuildForReconnect` runs once `authDecision` resolves — or `RequestManager.Restart` fails expired actions at drain/reconnect time? Let us verify what happens if a caller calls `Unsubscribe` or `Mutation` during `PhaseBackoffWait` or `PhaseDialing`: those operations update `sync.Core` immediately, and if `RebuildForReconnect` runs at `PhaseResolvingAuth` completion, any subscription/mutation added during backoff/dialing is cleanly included in `ModifyQuerySet{0->1}` and `ongoingRequests`, AND `c.outbox` is populated once with exact versions! Let's verify this invariant carefully in Section 3!).
+- **`PhaseConnected`** (`ConnectionState = StateConnected`, `inactivityTimer` active):
+  - `Ready` frames (`Core.NextReady()`) are handed to unbuffered `c.writeCh` via `loop`'s `select`.
+  - `evServerMessage`: feed `Core.ReceiveMessage`. Reset `lastServerResponse`; reset `backoff` ONLY when `msg` is a `Transition` advancing `remoteVersion` past `replayBarrier`. On `AuthError` / `FatalError` / `StartVersionMismatch` / `UnexpectedTransitionChunk`, enter `PhaseDrainingOldConn` (preserving `AuthError` counter & `AuthStateFailed`).
+  - `cmdSetAuth` / `cmdSetAdminAuth`: increment `authEpoch`, clear `latestResults`, enqueue `Authenticate` into `Core` single FIFO outbox, reset `consecutiveAuthErrors`. Stay in `PhaseConnected` (and on reconnect `authEpoch` mismatch fails prior-epoch incomplete requests).
+  - `cmdSetAuthFetcher`: increment `authGen` and `authEpoch`, clear `latestResults`, reset `consecutiveAuthErrors`, replace source with fetcher; call `Core.BeginAuthResolution(revoke: activeToken != NoToken)` (which appends `Authenticate(None)` if active token was non-None and raises `authFence` behind it); transition to `PhaseResolvingAuth` (`StateConnecting`, `needsInitialReplay = false`), arm `authFetchTimer`, and spawn `authFetcher(ctx, false)`.
+  - `evReadExited` / `evWriteExited` / `evInactivityTimeout`: enter `PhaseDrainingOldConn`.
+  - `cmdClose`: cancel `connCtx`, close transport, enter `PhaseClosed`.
 
-- **`PhaseClosed`**:
-  - Terminal state entered on `Client.Close()`. All waiters fail with `ErrClientClosed`; all mailboxes close with `ErrClientClosed`; `loop` drains `wg.Wait()` and exits.
+- **`PhaseDrainingOldConn`** (`ConnectionState = StateConnecting`):
+  - Entered immediately on any teardown from `PhaseResolvingAuth` or `PhaseConnected`.
+  - Action on entry: store `lastCloseReason`; set `state = StateConnecting`; cancel `connCtx`, cancel `fetchCtx`, call `conn.CloseNow()`, close `c.writeCh` once; mark whichever of `readActive`/`writeActive` remain true.
+  - Any subsequent `evServerMessage` or `evAuthFetched` arriving for the draining connection is ignored.
+  - `cmdSubscribe` / `cmdUnsubscribe` / `cmdMutation` / `cmdAction` / `cmdSetAuth*`: update `Core`/desired auth immediately (messages stay pending until next `Replay`).
+  - Wait non-blockingly for both `!readActive && !writeActive` via `evReadExited{connID}` and `evWriteExited{connID}`:
+    - Once both have exited (establishing strict happens-before with `writePump`): scan `pendingFrames` for `frame.attempted.Load() == true`, collect `sentRequestIDs`, and immediately call `Core.OnDisconnect(sentRequestIDs)` (which fails in-flight `Action`s and stale-epoch requests **immediately** without waiting for backoff or next dial!).
+    - Increment `connID++`.
+    - Compute `delay := backoff.Fail()` and arm `backoffTimer`; transition to `PhaseBackoffWait`.
+  - `cmdClose`: transition to `PhaseClosed` (external `Client.Close()` waits `<-c.loopDone` then `c.internalWG.Wait()`).
 
-## 3. Non-Blocking Outbox Handoff & `RebuildForReconnect` Timing
+- **`PhaseBackoffWait`** (`ConnectionState = StateConnecting`, `backoffTimer` armed):
+  - `evBackoffFired`: increment `connectionCount`, spawn new `dialAndReadPump` with `connID`, `connCtx`, `maxObservedTimestamp`, `lastCloseReason`, arm `dialTimer`; transition to `PhaseDialing`.
+  - `cmdSubscribe` / `cmdUnsubscribe` / `cmdMutation` / `cmdAction` / `cmdSetAuth*`: update `Core` / desired auth / `authEpoch` immediately while timer runs.
+  - `cmdClose`: stop `backoffTimer`, transition to `PhaseClosed`.
 
-Let us trace every edge case of outbox queueing and reconnect timing to verify zero gaps:
+- **`PhaseClosed`** (terminal state):
+  - Cancel `rootCtx`, `connCtx`, `fetchCtx`; call `conn.CloseNow()` if any; close `writeCh` if open; fail all waiters with `ErrClientClosed`; close all subscription/watch mailboxes with `ErrClientClosed`; exit `loop` (defer `close(c.loopDone)`).
 
-1. During `PhaseDialing` or `PhaseResolvingAuth` or `PhaseBackoffWait` or `PhaseDrainingOldConn`:
-   - `Subscribe`, `Unsubscribe`, `Mutation`, `Action`, `SetAuth*` update `sync.Core` state immediately (registering waiters, allocating `requestID`, updating `LocalQuery` / `authChangedAt`), **except** `sync.Core` outbox messages created before `PhaseResolvingAuth` completes on a fresh/reconnected socket do NOT go into `writeCh` yet.
-   - Instead, when `PhaseResolvingAuth` resolves on connection `connID`:
-     - If this connection has NOT yet sent its initial session state (`needsInitialReplay == true`):
-       - Call `core.RebuildForReconnect(resolvedToken)` -> produces `[Authenticate?, ModifyQuerySet(0->1), ongoingMutations/UnsentActions...]`.
-       - Replace `c.outbox` with these freshly built frames and transition to `PhaseConnected`.
-     - If this connection was ALREADY past initial replay (`needsInitialReplay == false`, i.e., runtime `SetAuthFetcher` swap on an existing connection):
-       - Call `core.SetAuth(resolvedToken)` -> appends `Authenticate` to `c.outbox`? Wait: any `Subscribe`/`Mutation`/`Action` calls that arrived WHILE `SetAuthFetcher` was awaiting `evAuthFetched` were ALREADY appended to `core.outbox`! We only need `Authenticate(resolvedToken)` to go **in front of** any business frames queued after the fetcher started!
-       - Make this structurally clean: during `PhaseResolvingAuth` after runtime `SetAuthFetcher`, keep business calls buffered in `core` (or `c.deferredOutbox`) until `Authenticate(resolvedToken)` is pushed first, OR enqueue `Authenticate(resolvedToken)` into `c.outbox` ahead of `c.deferredBizFrames`! Even simpler and impossible to misorder:
-         - Whenever `core` produces messages while `c.phase != PhaseConnected`:
-           - For initial connect / reconnect (`needsInitialReplay == true`), `core.RebuildForReconnect(resolvedToken)` drains/discards all pre-replay `core.outbox` messages and regenerates the canonical snapshot (`Authenticate?` + `ModifyQuerySet(0->1)` + `ongoingRequests`), so zero ordering bug is possible!
-           - For runtime `SetAuthFetcher` (`needsInitialReplay == false`), `loop` does NOT drain `core` business messages to `c.outbox` while in `PhaseResolvingAuth`: it holds incoming `Subscribe`/`Unsubscribe`/`Mutation`/`Action` requests in `core.outbox` (or only emits `Authenticate(None)` directly via `c.writePriority(authNoneMsg)`), and when `evAuthFetched` completes, calls `core.SetAuth(resolvedToken)` and **prepends** that `Authenticate` before draining `core.outbox` into `c.outbox`!
-         - Result: `Authenticate` is **mathematically guaranteed** to precede every business frame under both initial connect, reconnect, and runtime fetcher swap.
+## 3. Unbuffered `writeCh` Handoff & Eliminating `attempted` TOCTOU (M1)
 
-2. Inside `PhaseConnected`:
-   - In `loop`'s `select`:
-     - Prepare `var ch chan<- *outboundFrame; var next *outboundFrame`
-     - Only if `c.phase == PhaseConnected && len(c.outbox) > 0`: `ch = c.writeCh; next = c.outbox[0]`
-     - In `select`:
-       - `case ch <- next`: pop `c.outbox[0]`, append `next` to `c.pendingFrames` (only needed if `next.requestID != nil`, so memory is bounded to at most in-flight requests!).
-   - Because `writePump` reads from `writeCh` ONLY when not currently blocked in `WriteMessage`, `ch <- next` has zero lock-holding and only happens when `writePump` is ready for the next frame. If `writePump` IS stuck in `WriteMessage` on a dead TCP half-open socket, `c.outbox` buffers in `loop` without blocking `loop` from firing `inactivityTimer`, handling `Client.Close()`, or canceling `connCtx`!
-   - Bounded pending list: `pendingFrames` only retains frames with `requestID != nil` whose request is still in `RequestManager`; or cleared completely whenever the connection drains.
+1. `c.writeCh` is strictly **unbuffered** (`make(chan *outboundFrame)`).
+2. In `PhaseConnected`, `loop` peeks `frame, ok := c.session.NextReady()`. Only when `ok` is true does `loop` enable `case c.writeCh <- frame:` in `select`.
+3. When `c.writeCh <- frame` succeeds:
+   - `c.session.PopReady()` removes the frame from the reducer queue; if `frame.requestID != nil`, `frame` is appended to `c.pendingFrames`.
+   - From this instant, the frame is **non-cancelable**: caller `ctx.Done()` removes only the waiter notification target (`waiters[id]`), never touching `RequestManager` or `pendingFrames`.
+4. Only requests still inside `c.session`'s queue (not yet handed over `writeCh`) can be canceled and purged when `cmdCancelWaiter` arrives.
+5. `frame.attempted.Load()` is ONLY read by `loop` after `writePump` sends `evWriteExited{connID}`, guaranteeing a formal memory-model happens-before edge with `frame.attempted.Store(true)`.
 
 ## 4. Latest-Value Coalescing Mailbox (`mailbox[T]`)
 
-Used by `Subscription`, `WatchAllSubscription`, and `ConnectionStateWatch` to guarantee slow consumers NEVER stall `loop` and never suffer missed wakeups or unbounded channel growth:
+Used by `Subscription`, `WatchAllSubscription`, and `ConnectionStateWatch`:
 
 ```go
 type mailbox[T any] struct {
@@ -133,64 +141,46 @@ type mailbox[T any] struct {
     hasValue bool
     closed   bool
     closeErr error
-    notify   chan struct{} // buffered(1), signals new value available
-    done     chan struct{} // closed once under sync.Once / mu on Close
+    notify   chan struct{} // cap 1, never closed
+    done     chan struct{} // closed once under mu on Close
 }
 ```
 
-- **`Publish(v T)`**:
-  - Locks `mu`: if `closed`, unlocks and returns immediately. Otherwise sets `latest = v`, `hasValue = true`, unlocks.
-  - Non-blocking signal: `select { case m.notify <- struct{}{}: default: }`. Never closes `notify` (eliminating send-on-closed-channel panic!).
-- **`Close(err error)`**:
-  - Locks `mu`: if already `closed`, unlocks and returns. Sets `closed = true`, `closeErr = err`, closes `m.done`, unlocks.
+- **`Publish(v T)`**: Under `mu`, if `closed` return immediately; else set `latest = v`, `hasValue = true`. Unlock and execute `select { case m.notify <- struct{}{}: default: }`.
+- **`Close(err error)`**: Under `mu`, if `closed` return immediately; set `closed = true`, `closeErr = err`, close `m.done`.
 - **`Next(ctx context.Context) (T, error)`**:
-  - **Ordering contract on `Close()`**:
-    1. First check `if ctx.Err() != nil { return zero, ctx.Err() }` (respect caller cancellation immediately if already canceled).
-    2. Lock `mu`:
-       - If `hasValue` is true: consume `v := latest; hasValue = false; var zero T; latest = zero` (prevents retaining large old payloads), unlock, return `v, nil`. (Wait: what if `closed` is ALSO true, e.g., server sent final value then client closed? If `closed` is true due to `Client.Close()` or `sub.Close()`, callers expect `ErrClientClosed` / `ErrSubscriptionClosed` rather than stale unread values, OR drain? Specify explicitly: if `closed`, return `zero, closeErr` immediately so `Close()` is deterministic; otherwise if `hasValue`, consume and return `v, nil`!).
-       - Unlock `mu`.
-    3. `select`:
-       - `case <-ctx.Done()`: return `zero, ctx.Err()`
-       - `case <-m.done`: lock `mu`, read `closeErr`, unlock, return `zero, closeErr`
-       - `case <-m.notify`: loop back to step 2 (re-checks `closed`, then `hasValue`).
-- **Proof of No Lost Wakeup**:
-  - Suppose `Next` checks `hasValue == false` and unlocks `mu` right before `Publish` runs. `Publish` sets `hasValue = true` and sends to `notify` (cap 1). `Next` enters `select`, immediately receives from `notify`, loops back, reads `hasValue == true`!
-  - Suppose `Publish` fills `notify` (already len 1) and updates `latest` again. `Next` consumes `notify`, reads the newer `latest`, clears `hasValue = false`. If another `Publish` happens while `Next` was reading `notify`, `Next` checks `hasValue` under `mu` BEFORE sleeping on `select`, or `Publish` sets `notify` again. No wakeup can ever be lost.
+  1. If `ctx.Err() != nil`, return `zero, ctx.Err()`.
+  2. Lock `mu`: if `closed`, unlock and return `zero, closeErr`; if `hasValue`, take `v := latest`, clear `hasValue = false` and zero out `latest`, unlock and return `v, nil`; unlock.
+  3. Wait in `select` on `<-ctx.Done()`, `<-m.done`, or `<-m.notify` (looping to step 2 on `m.notify`).
+- Checking `closed` before `hasValue` makes `sub.Close()` / `client.Close()` immediately deterministic.
 
-## 5. Caller Context Cancellation & Lifecycle Rules
+## 5. Caller Cancellation, `Close()` & Error Separation (Choice G)
 
-- **`Query(ctx, name, args)`**:
-  - Calls `Subscribe(ctx, name, args)` with `defer sub.Close()` and waits for one `sub.Next(ctx)` result.
-  - If the first `FunctionResult` is an error (`*ConvexError` or `*FunctionError`), returns `(Value{}, err)` cleanly.
-- **`Mutation(ctx, name, args)` & `Action(ctx, name, args)`**:
-  - Validated (`UdfPath` + `Args`) synchronously in caller goroutine before sending command to `loop`.
-  - Sends command with `replyCh := make(chan requestOutcome, 1)` to `loop` selecting on `<-ctx.Done()` and `<-c.done`.
-  - Once accepted by `loop`, waits on `<-replyCh` vs `<-ctx.Done()`.
-  - If `<-ctx.Done()` fires before `replyCh`: asynchronously posts non-blocking/context-guarded `cmdCancelWaiter{requestID}` (or passes `waiterCtx`? Better: send `cmdCancelWaiter{requestID}` selecting on `<-c.done` only — `loop` never blocks so command send completes promptly as long as `loop` is alive) and returns `ctx.Err()`.
-  - **Canceled Request Policy**:
-    - Dropping the waiter inside `loop` frees caller memory.
-    - If an `Action` has NOT yet been handed to `writePump` (`!attempted`) when `cmdCancelWaiter` arrives, `loop` cancels and removes it from `RequestManager` & `outbox` so it won't needlessly run remotely.
-    - If a `Mutation` or already-attempted `Action` has already been dispatched, it continues cleanly in `RequestManager` (or if caller canceled an unstarted Mutation? Dropping unattempted Mutation is also safe and prevents surprise side effects after caller timeout! Specify: **any request still unattempted in `outbox` when its sole waiter cancels via `ctx.Done()` is removed before dispatch; once attempted on the wire, `Mutation` stays tracked through completion while `Action` obeys normal reconnect rules**).
-- **`Client.Close()`**:
-  - Protected by `sync.Once`, safe for concurrent calls, idempotent, returns `nil` (or waits for `wg.Wait()`).
-  - Closes `rootCtx` (`cancelRoot()`), triggers `loop` to tear down active connection (`conn.CloseNow()`), fails all pending waiters with `ErrClientClosed`, closes all active subscriptions and watchers with `ErrClientClosed`, and waits `c.wg.Wait()` before returning so **zero background goroutines remain leaked** after `Close()` returns!
+- **`Subscription.Next(ctx) (FunctionResult, error)`**:
+  - Returns `(FunctionResult, nil)` whenever the Convex query yields a value OR a Convex UDF error (`*FunctionError` / `*ConvexError` inside `FunctionResult`, accessed via `res.Value()`, `res.Err()`, or `res.Unwrap() (Value, error)`).
+  - Returns `(FunctionResult{}, err)` ONLY when `ctx` cancels (`ctx.Err()`), `sub.Close()` was called (`ErrSubscriptionClosed`), or `client.Close()` was called (`ErrClientClosed`).
+  - Thus standard Go loops checking `if err != nil` never terminate on transient query errors while keeping the reactive subscription open.
+- **`Query(ctx, name, args)`**: Calls `Subscribe` + `defer sub.Close()` and awaits one `sub.Next(ctx)`, returning `res.Unwrap()` (or transport/ctx error).
+- **`Mutation(ctx, ...)` & `Action(ctx, ...)`**: Synchronous input validation (`UdfPath` + `Args`); registers waiter in `loop`; if `ctx.Done()` fires before reply, sends `cmdCancelWaiter{requestID}` (guarded by `<-c.loopDone`) and returns `ctx.Err()`.
+- **`Client.Close()`**: Idempotent (`sync.Once`), cancels `rootCtx`, waits `<-c.loopDone`, then calls `c.internalWG.Wait()`, returning `nil`. Guarantees zero leaked internal goroutines upon return.
 
-## 6. Inactivity Heartbeat & Exponential Backoff
+## 6. Inactivity Heartbeat, Timeouts & Exponential Backoff
 
-- **Inactivity Check**:
-  - `loop` runs a single `inactivityTimer` (or ticker) checking every `inactivityCheckInterval` (default `5s`).
-  - `lastServerResponse` is initialized at dial completion (`evConnected`) and updated on **every** message or transport heartbeat (`evServerMessage`, including `Ping`, and optional WS ping/pong callback if supported).
-  - If `now.Sub(lastServerResponse) > inactivityTimeout` (default `30s`) while `phase == PhaseConnected || phase == PhaseResolvingAuth`: trigger reconnect with reason `"InactiveServer"`.
-- **Exponential Backoff**:
-  - `initialBackoff` default `100ms`, `maxBackoff` default `15s`.
-  - `Fail()` computes `min(initial * 2^failures, max)` (capping shift so large `failures` never overflows `time.Duration`), increments `failures`, and multiplies by `jitter` in `[0.0, 1.0)` (`math/rand/v2.Float64()`).
-  - `Reset()` sets `failures = 0` when receiving the first valid server text message on a connection (matching `convex-rs`), or on reaching `PhaseConnected`? Wait: matching `convex-rs`, reset on any received `ServerMessage` (valid frame from server proves server communication succeeded).
+- **Timeouts**:
+  - `dialTimeout` default `15s` (`WithDialTimeout`).
+  - `authFetchTimeout` default `15s` (`WithAuthFetchTimeout`).
+  - `inactivityCheckInterval` default `5s` (`WithInactivityCheck`).
+  - `inactivityTimeout` default `30s` (`WithInactivityTimeout`): resets `lastServerResponse` on every valid incoming WS frame (including `Ping`). Timeout triggers `"InactiveServer"` teardown into `PhaseDrainingOldConn`.
+- **Exponential Backoff (H6)**:
+  - `initialBackoff` default `100ms`, `maxBackoff` default `15s` (`WithBackoff`), with injected RNG source (`func() float64`) for deterministic `synctest` verification.
+  - `Fail()` caps shift exponent to avoid overflow, increments `failures`, returns `jitter * min(initial * 2^failures, max)`.
+  - **`Reset()` Rule**: `backoff.Reset()` and `consecutiveAuthErrors = 0` run ONLY when `phase == PhaseConnected` and a `Transition` advances `remoteVersion` past `replayBarrier`. `AuthError`, `FatalError`, and `Ping` NEVER reset backoff.
 
 ## 7. Public Go API Surface (`package convex`)
 
 ```go
-// Client management
-func NewClient(ctx context.Context, deploymentURL string, opts ...Option) (*Client, error)
+// Client lifecycle
+func NewClient(deploymentURL string, opts ...Option) (*Client, error)
 func (c *Client) Close() error
 
 // Function execution
@@ -199,9 +189,15 @@ func (c *Client) Mutation(ctx context.Context, name string, args Args) (Value, e
 func (c *Client) Action(ctx context.Context, name string, args Args) (Value, error)
 
 // Reactive subscriptions
+type FunctionResult struct { ... }
+func (r FunctionResult) IsOK() bool
+func (r FunctionResult) Value() Value
+func (r FunctionResult) Err() error
+func (r FunctionResult) Unwrap() (Value, error)
+
 func (c *Client) Subscribe(ctx context.Context, name string, args Args) (*Subscription, error)
 func (s *Subscription) ID() SubscriberID
-func (s *Subscription) Next(ctx context.Context) (Value, error)
+func (s *Subscription) Next(ctx context.Context) (FunctionResult, error)
 func (s *Subscription) Close() error
 
 // Consistent multi-query view
@@ -210,24 +206,37 @@ func (w *WatchAllSubscription) Next(ctx context.Context) (QueryResults, error)
 func (w *WatchAllSubscription) Close() error
 
 type QueryResults struct { ... }
-func (qr QueryResults) Get(id SubscriberID) (Value, error, bool) // ok=false if no result yet; err!=nil if query failed
+func (qr QueryResults) Get(id SubscriberID) (FunctionResult, bool)
 func (qr QueryResults) Len() int
 func (qr QueryResults) IDs() []SubscriberID
 
-// Connection state observation
+// Connection & Auth state observation
 type ConnectionState int
 const (
     StateConnecting ConnectionState = iota
     StateConnected
 )
+type AuthState int
+const (
+    AuthStateNone AuthState = iota
+    AuthStateAuthenticated
+    AuthStateFailed
+)
+type ConnectionEvent struct {
+    State     ConnectionState
+    Epoch     uint64
+    AuthState AuthState
+}
+
 func (c *Client) ConnectionState(ctx context.Context) (ConnectionState, error)
+func (c *Client) AuthState(ctx context.Context) (AuthState, error)
 func (c *Client) WatchConnectionState(ctx context.Context) (*ConnectionStateWatch, error)
-func (w *ConnectionStateWatch) Next(ctx context.Context) (ConnectionState, error)
+func (w *ConnectionStateWatch) Next(ctx context.Context) (ConnectionEvent, error)
 func (w *ConnectionStateWatch) Close() error
 
 // Authentication
 type AuthFetcher func(ctx context.Context, forceRefresh bool) (AuthToken, error)
-func (c *Client) SetAuth(ctx context.Context, token string) error      // empty string clears auth (NoToken)
+func (c *Client) SetAuth(ctx context.Context, token string) error      // empty string clears auth
 func (c *Client) ClearAuth(ctx context.Context) error
 func (c *Client) SetAdminAuth(ctx context.Context, deployKey string, actingAs *UserIdentity) error
 func (c *Client) SetAuthFetcher(ctx context.Context, fetcher AuthFetcher) error // nil clears auth
@@ -237,23 +246,30 @@ func WithAuth(token AuthToken) Option
 func WithAuthFetcher(fetcher AuthFetcher) Option
 func WithClientID(clientID string) Option
 func WithLogger(logger *slog.Logger) Option
+func WithMaxMessageBytes(n int64) Option
+func WithDialTimeout(d time.Duration) Option
+func WithAuthFetchTimeout(d time.Duration) Option
 func WithInactivityCheck(d time.Duration) Option
 func WithInactivityTimeout(d time.Duration) Option
 func WithBackoff(initial, max time.Duration) Option
 
 // Errors
 var (
-    ErrClientClosed       = errors.New("convex: client closed")
-    ErrSubscriptionClosed = errors.New("convex: subscription closed")
-    ErrInvalidConfig      = errors.New("convex: invalid configuration")
+    ErrClientClosed           = errors.New("convex: client closed")
+    ErrSubscriptionClosed     = errors.New("convex: subscription closed")
+    ErrInvalidConfig          = errors.New("convex: invalid configuration")
+    ErrAuthFailed             = errors.New("convex: authentication failed")
+    ErrAuthChanged            = errors.New("convex: authentication changed before request completed")
+    ErrAuthChangedBeforeSend  = errors.New("convex: authentication changed before request was sent")
 )
 type FunctionError struct { Message string }
 type ConvexError struct { Message string; Data Value }
+type AuthChangedError struct { Err error } // Unwrap() returns ErrAuthChanged or ErrAuthChangedBeforeSend
 ```
 
 - **Option Validation Rules**:
   - `WithAuth` and `WithAuthFetcher` are mutually exclusive (`ErrInvalidConfig`).
-  - `WithInactivityCheck` / `WithInactivityTimeout` must be `> 0` and `inactivityCheck <= inactivityTimeout`.
+  - `WithDialTimeout`, `WithAuthFetchTimeout`, `WithInactivityCheck`, `WithInactivityTimeout` must be `> 0`, with `inactivityCheck <= inactivityTimeout`.
   - `WithBackoff(initial, max)` requires `initial > 0 && max >= initial`.
-  - Passing `nil` `AuthToken` / invalid `AuthToken` or empty `clientID` returns `ErrInvalidConfig`.
-  - Note on `WithTransport`: internal test hook (`internal/transport`) injected cleanly without polluting exported `convex` package surface (tests inside `package convex` or `internal/testutil` helper hook).
+  - `WithMaxMessageBytes(n)` requires `n > 0 || n == -1`.
+  - Invalid `AuthToken` or empty `clientID` returns `ErrInvalidConfig`.
