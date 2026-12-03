@@ -500,11 +500,11 @@ func TestRequestIDRotationAtThresholdN7(t *testing.T) {
 	if s.Phase() != csync.PhaseDraining {
 		t.Fatalf("expected idle connection to enter PhaseDraining for N7 rotation, got %v", s.Phase())
 	}
-	if s.SessionID() != "sess-2" {
-		t.Fatalf("expected rotated sessionId sess-2, got %s", s.SessionID())
-	}
 	s.Step(csync.EvReadExited{ConnID: 1, Reason: "SessionRequestIdRotation"})
 	s.Step(csync.EvWriteExited{ConnID: 1, Reason: "SessionRequestIdRotation"})
+	if s.SessionID() != "sess-2" {
+		t.Fatalf("expected rotated sessionId sess-2 on disconnect, got %s", s.SessionID())
+	}
 	s.Step(csync.EvBackoffFired{})
 	s.Step(csync.EvDialConnected{ConnID: 2})
 	rotFrames := drainReady(s)
@@ -580,13 +580,16 @@ func TestRequestIDRotationAtThresholdN7(t *testing.T) {
 	if !mutACompleted {
 		t.Fatal("expected mutA completion at TS=50")
 	}
-	if sB.Phase() != csync.PhaseDraining || sB.SessionID() != "sessB-2" {
-		t.Fatalf("expected rotation after mutA finished, got phase=%v sess=%s", sB.Phase(), sB.SessionID())
+	if sB.Phase() != csync.PhaseDraining {
+		t.Fatalf("expected draining for rotation after mutA finished, got phase=%v", sB.Phase())
 	}
 
 	// Reconnect on sessB-2 -> ONLY m:queued(RequestID=0) runs; mutA MUST NOT execute again!
 	sB.Step(csync.EvReadExited{ConnID: 2, Reason: "SessionRequestIdRotation"})
 	sB.Step(csync.EvWriteExited{ConnID: 2, Reason: "SessionRequestIdRotation"})
+	if sB.SessionID() != "sessB-2" {
+		t.Fatalf("expected rotated sessionId sessB-2 on disconnect, got %s", sB.SessionID())
+	}
 	sB.Step(csync.EvBackoffFired{})
 	sB.Step(csync.EvDialConnected{ConnID: 3})
 	replay2 := drainReady(sB)
@@ -595,6 +598,50 @@ func TestRequestIDRotationAtThresholdN7(t *testing.T) {
 	}
 	if mm, ok := replay2[1].Message.(protocol.MutationMessage); !ok || mm.UdfPath.Canonical() != "m.js:queued" || mm.RequestID != 0 {
 		t.Fatalf("unexpected rotated replay frame: %#v", replay2[1].Message)
+	}
+
+	// Subcase C (B2): rotatingSession=true with only an in-flight Action -> disconnect clears Action,
+	// so onDisconnect MUST atomically rotate sessionId AND reset nextRequestID=0!
+	var sessSeqC atomic.Int32
+	sC := csync.NewSession(csync.Config{
+		SessionID:            "sessC-1",
+		NewSessionID:         func() string { return fmt.Sprintf("sessC-%d", sessSeqC.Add(1)+1) },
+		AuthSource:           csync.SourceStatic,
+		InitialToken:         protocol.NoToken(),
+		InitialNextRequestID: csync.MaxRequestIDBeforeRotation - 1,
+		Backoff:              backoff.New(50*time.Millisecond, 500*time.Millisecond, func() float64 { return 0.5 }),
+	})
+	sC.Step(csync.EvStart{})
+	sC.Step(csync.EvDialConnected{ConnID: 1})
+	drainReady(sC)
+	sC.Step(csync.EvServerMessage{ConnID: 1, Message: mkTransition(0, 0, 0, 1, 0, 1)})
+
+	sC.Step(csync.EvRequest{Type: csync.RequestAction, UdfPath: mustPath(t, "a:inFlight"), Args: protocol.Object(nil)})
+	drainReady(sC) // EverAttempted=true, RequestID = Max-1
+	sC.Step(csync.EvRequest{Type: csync.RequestMutation, UdfPath: mustPath(t, "m:afterAction"), Args: protocol.Object(nil)})
+	// Unrelated disconnect fails a:inFlight (FailActionInFlight), leaving 0 attempted requests -> must rotate sessionId!
+	sC.Step(csync.EvReadExited{ConnID: 1, Reason: "drop"})
+	sC.Step(csync.EvWriteExited{ConnID: 1, Reason: "drop"})
+	if sC.SessionID() != "sessC-2" {
+		t.Fatalf("B2 violation: onDisconnect reset nextRequestID without rotating sessionId (got %s, want sessC-2)", sC.SessionID())
+	}
+	effDial := sC.Step(csync.EvBackoffFired{})
+	var dialSess string
+	for _, e := range effDial {
+		if d, ok := e.(csync.EffStartDial); ok {
+			dialSess = d.SessionID
+		}
+	}
+	if dialSess != "sessC-2" {
+		t.Fatalf("expected EffStartDial sessionId sessC-2, got %s", dialSess)
+	}
+	sC.Step(csync.EvDialConnected{ConnID: 2})
+	replayC := drainReady(sC)
+	if len(replayC) != 2 {
+		t.Fatalf("expected MQS + m:afterAction on new session, got %d frames", len(replayC))
+	}
+	if mm, ok := replayC[1].Message.(protocol.MutationMessage); !ok || mm.RequestID != 0 {
+		t.Fatalf("expected RequestID=0 under new sessionId, got %#v", replayC[1].Message)
 	}
 }
 
@@ -676,6 +723,38 @@ func TestDedupedSubscriberInitialDeliveryR1(t *testing.T) {
 	effDedupRetry := s2.Step(csync.EvSubscribe{UdfPath: mustPath(t, "pub:list"), Args: protocol.Object(nil)})
 	if sc := effDedupRetry[0].(csync.EffSubscribeCreated); sc.Cached == nil || !sc.Cached.Value.Equal(v11) {
 		t.Fatalf("R1: expected cached value 11 in AuthRetrying, got %+v", sc.Cached)
+	}
+
+	// Part D (B1): runtime SetAuthFetcher sends Authenticate(None), Transition populates anonymous latestResults,
+	// then fetch fails -> enters AuthRetrying; deduped Subscribe MUST still hit anonymous cache!
+	s3 := newTestSession(t, csync.SourceStatic, mustUserTok(t, "jwt-A"))
+	s3.Step(csync.EvDialConnected{ConnID: 1})
+	drainReady(s3)
+	s3.Step(csync.EvSubscribe{UdfPath: mustPath(t, "q:pub"), Args: protocol.Object(nil)})
+	drainReady(s3)
+	s3.Step(csync.EvServerMessage{
+		ConnID:  1,
+		Message: mkTransition(0, 0, 0, 2, 1, 5, protocol.StateModification{Kind: protocol.StateModQueryUpdated, QueryID: 0, Value: protocol.Int64(1)}),
+	})
+
+	effSwap := s3.Step(csync.EvSetAuthFetcher{})
+	var gen uint64
+	for _, e := range effSwap {
+		if f, ok := e.(csync.EffStartAuthFetch); ok {
+			gen = f.AuthGen
+		}
+	}
+	drainReady(s3) // Authenticate(None) baseVersion=1 -> identityVersion=2
+	v2 := protocol.Int64(2)
+	s3.Step(csync.EvServerMessage{
+		ConnID:  1,
+		Message: mkTransition(2, 1, 5, 2, 2, 10, protocol.StateModification{Kind: protocol.StateModQueryUpdated, QueryID: 0, Value: v2}),
+	})
+	// Fetch fails -> runtime AuthResolving -> AuthRetrying must preserve post-barrier anonymous latestResults!
+	s3.Step(csync.EvAuthFetched{ConnID: 1, AuthGen: gen, Success: false, ErrType: "err"})
+	effDedupB1 := s3.Step(csync.EvSubscribe{UdfPath: mustPath(t, "q:pub"), Args: protocol.Object(nil)})
+	if sc := effDedupB1[0].(csync.EffSubscribeCreated); sc.Cached == nil || !sc.Cached.Value.Equal(v2) {
+		t.Fatalf("B1: runtime AuthRetrying wiped post-barrier anonymous cache, got %+v", sc.Cached)
 	}
 }
 

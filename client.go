@@ -133,6 +133,7 @@ type Client struct {
 	authFetcher     AuthFetcher
 	authFetchCancel context.CancelFunc
 	authFetchGen    uint64
+	authFetchConnID uint64
 
 	subs        map[SubscriberID]*mailbox[FunctionResult]
 	watchAlls   map[uint64]*mailbox[QueryResults]
@@ -796,7 +797,7 @@ func (c *Client) runEffects(effects []csync.Effect) bool {
 }
 
 func (c *Client) cancelConnHandle(connID uint64) {
-	if c.authFetchCancel != nil {
+	if c.authFetchCancel != nil && c.authFetchConnID == connID {
 		c.authFetchCancel()
 		c.authFetchCancel = nil
 	}
@@ -821,6 +822,7 @@ func (c *Client) startAuthFetch(eff csync.EffStartAuthFetch) {
 	fetchCtx, fetchCancel := context.WithCancel(c.rootCtx)
 	c.authFetchCancel = fetchCancel
 	c.authFetchGen = eff.AuthGen
+	c.authFetchConnID = eff.ConnID
 	fetcher := c.authFetcher
 
 	// Intentionally NOT added to c.internalWG (H1: Close() never blocks on user callbacks).

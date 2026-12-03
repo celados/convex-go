@@ -56,7 +56,7 @@ Verify exact encode/decode parity against `convex-rs@0.11.1` and `convex-backend
   - Requests handed off on a previous connection (`everAttempted == true`) fail with `ErrAuthChanged` (NEVER `ErrAuthChangedBeforeSend`) after reconnect + auth change.
 - `connID` at spawn + stale `evConnected` `EffCloseStaleConn` (N5).
 - `PhaseConnected`-only outbox generation + `Replay` unconditional clear (N6).
-- `nextRequestID` threshold rotation guard draining `everAttempted && !Completed` requests before rotating `sessionId` (N7).
+- `nextRequestID` threshold rotation guard draining all `everAttempted` requests (including `Completed` `Mutation`s awaiting `Transition`) before atomically rotating `sessionId` and resetting `nextRequestID = 0` (N7).
 - `backoffResetWindow` stability timer (N8) and `consecutiveAuthErrors >= 3` (`ErrAuthFailed`).
 
 ### 2.2 Stateful Randomized Property Model-Checker (`TestSessionReducerProperties`)

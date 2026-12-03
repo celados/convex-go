@@ -107,7 +107,7 @@ Inside `PhaseConnected`, orthogonal substate `authResolution` is a closed 3-stat
   - Discard stale `evServerMessage` / `evAuthFetched` from draining `connID`.
   - `cmdSubscribe` / `cmdUnsubscribe` / `cmdMutation` / `cmdAction` / `cmdSetAuth*`: mutate `Core` domain state / desired auth ONLY (zero outbox additions).
   - Once `!readActive && !writeActive` (via `evReadExited{connID}` and `evWriteExited{connID}`):
-    - Call `Core.OnDisconnect()` (failing sent `Action`s and stale-epoch incomplete requests immediately, resetting `remoteVersion`/`remoteQuerySet`/versions, clearing outbox, lowering `authFence`, and resetting `nextRequestID = 0` if `rotatingSession`).
+    - Call `Core.OnDisconnect()` (failing sent `Action`s and stale-epoch incomplete requests immediately, resetting `remoteVersion`/`remoteQuerySet`/versions, clearing outbox, lowering `authFence`, and atomically rotating `sessionId` + resetting `nextRequestID = 0` iff `rotatingSession && zero everAttempted requests remain`).
     - Compute `delay := backoff.Fail()`, arm `backoffTimer`, transition to `PhaseBackoff`.
   - `rootCtx.Done()`: transition to `PhaseClosed`.
 

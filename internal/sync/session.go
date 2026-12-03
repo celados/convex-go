@@ -777,12 +777,11 @@ func (s *Session) handleAuthOutcome(success bool, tok protocol.AuthToken, errTyp
 	}
 	eff = append(eff, EffLog{Level: "warn", Message: "auth token fetch failed", ErrType: errType})
 
-	// Clear stale authenticated query cache while falling back to AuthRetrying,
-	// keeping authEpoch unchanged so same-fetcher in-flight requests remain fenced until recovery.
-	s.core.clearLatestResults()
 	s.authRetryCount++
 
 	if s.phase == PhaseHandshaking {
+		// Clear stale pre-disconnect authenticated cache before falling back to anonymous AuthRetrying.
+		s.core.clearLatestResults()
 		eff = append(eff, s.replayAndEnterConnected(protocol.NoToken(), AuthRetrying)...)
 		if s.authRetryCount >= s.cfg.AuthRetryBudget {
 			eff = append(eff, s.failFencedRequestsWithError(FailAuthFailed)...)
@@ -1165,9 +1164,6 @@ func (s *Session) maybeRotateSessionOnDrain() []Effect {
 	if s.core.hasAttemptedRequests() {
 		return nil
 	}
-	if s.cfg.NewSessionID != nil {
-		s.sessionID = s.cfg.NewSessionID()
-	}
 	return s.enterDraining("SessionRequestIdRotation")
 }
 
@@ -1235,7 +1231,10 @@ func (s *Session) onDisconnect() []Effect {
 	s.activeToken = protocol.NoToken()
 
 	if s.core.rotatingSession && !s.core.hasAttemptedRequests() {
-		// Reassign all remaining queued requests cleanly under the new sessionId on Replay.
+		// Atomically rotate sessionId and reassign unattempted requests when resetting nextRequestID.
+		if s.cfg.NewSessionID != nil {
+			s.sessionID = s.cfg.NewSessionID()
+		}
 		clear(s.core.reqByWireID)
 		for _, req := range s.core.requests {
 			if req.Status != StatusCompleted && !req.EverAttempted {
