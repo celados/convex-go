@@ -388,6 +388,15 @@ func (s *Session) ConnectionState() ConnectionEvent {
 	}
 }
 
+// Snapshot returns the current consistent WatchAll snapshot when connected,
+// auth-resolved, and past any sync barrier.
+func (s *Session) Snapshot() (map[uint64]FunctionOutcome, bool) {
+	if s.phase != PhaseConnected || s.authResolution != AuthResolved || !s.core.barrierSatisfied() {
+		return nil, false
+	}
+	return s.core.buildSnapshot(s.authEpoch), true
+}
+
 // NextReady returns the head frame ready for unbuffered writeCh handoff (never past authFence).
 func (s *Session) NextReady() (*OutboxEntry, bool) {
 	if s.phase != PhaseConnected {
@@ -778,6 +787,7 @@ func (s *Session) handleAuthOutcome(success bool, tok protocol.AuthToken, errTyp
 	}
 
 	s.authResolution = AuthRetrying
+	s.hoistFencedQueryModifications()
 	if s.authRetryCount >= s.cfg.AuthRetryBudget {
 		eff = append(eff, s.failFencedRequestsWithError(FailAuthFailed)...)
 	}
@@ -787,6 +797,26 @@ func (s *Session) handleAuthOutcome(success bool, tok protocol.AuthToken, errTyp
 	delay := s.cfg.Backoff.Fail()
 	eff = append(eff, EffArmTimer{Kind: TimerAuthRetry, ConnID: s.connID, Gen: s.authGen, Delay: delay})
 	return eff
+}
+
+// hoistFencedQueryModifications promotes any FrameModifyQuerySet queued behind authFence during
+// AuthResolving ahead of fenceIdx (preserving their relative BaseVersion order) before AuthRetrying
+// allows subsequent ModifyQuerySet frames to insert directly at fenceIdx.
+func (s *Session) hoistFencedQueryModifications() {
+	if !s.fenceActive || s.fenceIdx >= len(s.outbox) {
+		return
+	}
+	head := slices.Clone(s.outbox[:s.fenceIdx])
+	var tail []*OutboxEntry
+	for _, entry := range s.outbox[s.fenceIdx:] {
+		if entry.Kind == FrameModifyQuerySet {
+			head = append(head, entry)
+		} else {
+			tail = append(tail, entry)
+		}
+	}
+	s.fenceIdx = len(head)
+	s.outbox = append(head, tail...)
 }
 
 func (s *Session) beginAuthResolution(revoke bool) {

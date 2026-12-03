@@ -467,3 +467,68 @@ func TestRequestIDRotationAtThresholdN7(t *testing.T) {
 		s.Step(csync.EvWriteExited{ConnID: uint64(attempt), Reason: "auth"})
 	}
 }
+
+func TestModifyQuerySetOrderAcrossAuthResolvingToAuthRetrying(t *testing.T) {
+	s := newTestSession(t, csync.SourceStatic, mustUserTok(t, "jwt-initial"))
+	s.Step(csync.EvDialConnected{ConnID: 1})
+	drainReady(s) // Auth(jwt-initial), MQS(0->1)
+	s.Step(csync.EvServerMessage{ConnID: 1, Message: mkTransition(0, 0, 0, 1, 1, 5)})
+
+	// Runtime swap to SourceFetcher enters AuthResolving with active authFence.
+	effFetcher := s.Step(csync.EvSetAuthFetcher{})
+	var authGen uint64
+	for _, e := range effFetcher {
+		if f, ok := e.(csync.EffStartAuthFetch); ok {
+			authGen = f.AuthGen
+		}
+	}
+
+	// Queue Mutation and Subscribe("a:one") while AuthResolving (MQS 1->2 sits behind fence).
+	s.Step(csync.EvRequest{Type: csync.RequestMutation, UdfPath: mustPath(t, "m:fenced"), Args: protocol.Object(nil)})
+	s.Step(csync.EvSubscribe{UdfPath: mustPath(t, "a:one"), Args: protocol.Object(nil)})
+
+	// AuthFetcher failure transitions AuthResolving -> AuthRetrying and must hoist MQS(1->2) ahead of fence.
+	s.Step(csync.EvAuthFetched{ConnID: 1, AuthGen: authGen, Success: false, ErrType: "err"})
+
+	// Subsequent Subscribe("b:two") while AuthRetrying inserts MQS(2->3) at fenceIdx AFTER MQS(1->2).
+	s.Step(csync.EvSubscribe{UdfPath: mustPath(t, "b:two"), Args: protocol.Object(nil)})
+
+	readyBeforeRecovery := drainReady(s)
+	if len(readyBeforeRecovery) != 3 {
+		t.Fatalf("expected 3 ready frames before recovery (Auth(None), MQS 1->2, MQS 2->3), got %d", len(readyBeforeRecovery))
+	}
+	if _, ok := readyBeforeRecovery[0].Message.(protocol.AuthenticateMessage); !ok {
+		t.Fatalf("frame[0]=%T, want AuthenticateMessage", readyBeforeRecovery[0].Message)
+	}
+	mqs1, ok1 := readyBeforeRecovery[1].Message.(protocol.ModifyQuerySetMessage)
+	mqs2, ok2 := readyBeforeRecovery[2].Message.(protocol.ModifyQuerySetMessage)
+	if !ok1 || !ok2 {
+		t.Fatalf("expected two ModifyQuerySetMessages, got %T and %T", readyBeforeRecovery[1].Message, readyBeforeRecovery[2].Message)
+	}
+	if mqs1.BaseVersion != 1 || mqs1.NewVersion != 2 || mqs2.BaseVersion != 2 || mqs2.NewVersion != 3 {
+		t.Fatalf("non-contiguous MQS versions: (%d->%d), (%d->%d)", mqs1.BaseVersion, mqs1.NewVersion, mqs2.BaseVersion, mqs2.NewVersion)
+	}
+	if _, fenced := s.NextReady(); fenced {
+		t.Fatal("fenced Mutation leaked ahead of auth recovery")
+	}
+
+	// Recover fetcher -> Authenticate(tok) followed cleanly by fenced Mutation.
+	effRetry := s.Step(csync.EvAuthRetryFired{ConnID: 1, AuthGen: authGen})
+	var retryGen uint64
+	for _, e := range effRetry {
+		if f, ok := e.(csync.EffStartAuthFetch); ok {
+			retryGen = f.AuthGen
+		}
+	}
+	s.Step(csync.EvAuthFetched{ConnID: 1, AuthGen: retryGen, Success: true, Token: mustUserTok(t, "jwt-recovered")})
+	afterRecovery := drainReady(s)
+	if len(afterRecovery) != 2 {
+		t.Fatalf("expected 2 frames after recovery (Auth + fenced Mutation), got %d", len(afterRecovery))
+	}
+	if _, ok := afterRecovery[0].Message.(protocol.AuthenticateMessage); !ok {
+		t.Fatalf("recovery[0]=%T, want AuthenticateMessage", afterRecovery[0].Message)
+	}
+	if _, ok := afterRecovery[1].Message.(protocol.MutationMessage); !ok {
+		t.Fatalf("recovery[1]=%T, want MutationMessage", afterRecovery[1].Message)
+	}
+}
