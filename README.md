@@ -2,7 +2,7 @@
 
 Pure Go client library for [Convex](https://convex.dev) using the native WebSocket sync protocol — zero CGO, context-first concurrency, real-time reactive subscriptions, consistent multi-query snapshots, and automatic reconnection with exponential backoff.
 
-> **Status**: Specification & Architecture Design phase (Phase A v0.2). See [docs/implementation-plan.md](docs/implementation-plan.md) for the implementation roadmap.
+> **Status**: Implementing Phase B1 against accepted v0.3 specs. See [docs/implementation-plan.md](docs/implementation-plan.md) for the implementation roadmap.
 
 ## Package Layout
 
