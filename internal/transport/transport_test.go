@@ -26,7 +26,7 @@ func TestDeploymentToWSURL(t *testing.T) {
 	}{
 		{"https://happy-otter-123.convex.cloud", "wss://happy-otter-123.convex.cloud/api/sync", false},
 		{"http://127.0.0.1:3210/", "ws://127.0.0.1:3210/api/sync", false},
-		{"wss://proxy.example.com/convex", "wss://proxy.example.com/convex/api/sync", false},
+		{"wss://proxy.example.com/convex?token=abc#frag", "wss://proxy.example.com/api/sync?token=abc", false},
 		{"https://example.com/api/sync", "wss://example.com/api/sync", false},
 		{"ftp://example.com", "", true},
 		{"", "", true},

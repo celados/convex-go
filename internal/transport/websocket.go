@@ -22,7 +22,7 @@ func (d WebSocketDialer) Dial(ctx context.Context, cfg DialConfig) (Conn, string
 		clientID = DefaultClientID
 	}
 	maxBytes := cfg.MaxMessageBytes
-	if maxBytes <= 0 {
+	if maxBytes == 0 {
 		maxBytes = DefaultMaxMessageBytes
 	}
 
@@ -39,7 +39,7 @@ func (d WebSocketDialer) Dial(ctx context.Context, cfg DialConfig) (Conn, string
 		_ = resp.Body.Close()
 	}
 	if err != nil {
-		return nil, "", fmt.Errorf("convex: websocket dial failed: %w", err)
+		return nil, "", dialStageError{stage: "DialError", err: err}
 	}
 
 	var depWarning string
@@ -60,11 +60,11 @@ func (d WebSocketDialer) Dial(ctx context.Context, cfg DialConfig) (Conn, string
 	payload, err := protocol.EncodeClientMessage(connectMsg)
 	if err != nil {
 		_ = wsConn.CloseNow()
-		return nil, "", fmt.Errorf("convex: encode Connect failed: %w", err)
+		return nil, "", dialStageError{stage: "EncodeConnectError", err: err}
 	}
 	if err := wsConn.Write(ctx, websocket.MessageText, payload); err != nil {
 		_ = wsConn.CloseNow()
-		return nil, "", fmt.Errorf("convex: send Connect failed: %w", err)
+		return nil, "", dialStageError{stage: "WriteConnectError", err: err}
 	}
 
 	return &coderWSConn{c: wsConn}, depWarning, nil

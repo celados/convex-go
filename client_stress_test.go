@@ -350,25 +350,36 @@ func TestChaosConcurrentHammer(t *testing.T) {
 
 	// 64 concurrent client workers.
 	const numWorkers = 64
+	var queryOK, mutOK, actOK, subOK atomic.Int64
 	var workersWG sync.WaitGroup
 	for w := 0; w < numWorkers; w++ {
 		workersWG.Add(1)
 		go func(workerID int) {
 			defer workersWG.Done()
 			wrng := rand.New(rand.NewPCG(uint64(seed), uint64(workerID+10)))
+			var actSeq int64
 			for chaosCtx.Err() == nil {
 				opCtx, opCancel := context.WithTimeout(chaosCtx, 300*time.Millisecond)
 				switch wrng.IntN(7) {
 				case 0:
-					_, _ = c.Query(opCtx, "tasks:list", nil)
+					if _, qErr := c.Query(opCtx, "tasks:list", nil); qErr == nil {
+						queryOK.Add(1)
+					}
 				case 1:
-					_, _ = c.Mutation(opCtx, "tasks:inc", nil)
+					if _, mErr := c.Mutation(opCtx, "tasks:inc", nil); mErr == nil {
+						mutOK.Add(1)
+					}
 				case 2:
-					_, _ = c.Action(opCtx, "actions:once", nil)
+					actSeq++
+					if _, aErr := c.Action(opCtx, "actions:once", Args{"opId": fmt.Sprintf("w%d-%d", workerID, actSeq)}); aErr == nil {
+						actOK.Add(1)
+					}
 				case 3:
 					sub, sErr := c.Subscribe(opCtx, fmt.Sprintf("tasks:q%d", workerID%8), nil)
 					if sErr == nil {
-						_, _ = sub.Next(opCtx)
+						if _, nErr := sub.Next(opCtx); nErr == nil {
+							subOK.Add(1)
+						}
 						_ = sub.Close()
 					}
 				case 4:
@@ -434,6 +445,12 @@ func TestChaosConcurrentHammer(t *testing.T) {
 
 	if err := c.Close(); err != nil {
 		t.Fatalf("Close failed: %v", err)
+	}
+	if queryOK.Load() == 0 || mutOK.Load() == 0 || actOK.Load() == 0 || subOK.Load() == 0 {
+		t.Fatalf("liveness failure during chaos: queryOK=%d mutOK=%d actOK=%d subOK=%d", queryOK.Load(), mutOK.Load(), actOK.Load(), subOK.Load())
+	}
+	if fs.MutationExecCount() < mutOK.Load() {
+		t.Fatalf("server mutation executions %d < client-confirmed mutations %d", fs.MutationExecCount(), mutOK.Load())
 	}
 	fs.AssertHealthy(t)
 	fs.Close()

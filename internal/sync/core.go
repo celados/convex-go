@@ -105,12 +105,13 @@ func (r *Request) buildWireMessage() protocol.ClientMessage {
 }
 
 type localQuery struct {
-	createdSeq  uint64
-	wireQueryID uint32
-	udfPath     protocol.UdfPath
-	args        protocol.Value
-	token       string
-	subscribers map[uint64]struct{}
+	createdSeq     uint64
+	wireQueryID    uint32
+	udfPath        protocol.UdfPath
+	args           protocol.Value
+	token          string
+	subscribers    map[uint64]struct{}
+	pendingInitial map[uint64]struct{}
 }
 
 type cachedResult struct {
@@ -226,6 +227,9 @@ func (c *Core) subscribe(
 				cached = &cp
 			}
 		}
+		if cached == nil {
+			existing.pendingInitial[subID] = struct{}{}
+		}
 		return subID, cached, nil, nil
 	}
 
@@ -233,11 +237,12 @@ func (c *Core) subscribe(
 	c.nextCreatedSeq++
 
 	q := &localQuery{
-		createdSeq:  seq,
-		udfPath:     udfPath,
-		args:        args,
-		token:       token,
-		subscribers: map[uint64]struct{}{subID: {}},
+		createdSeq:     seq,
+		udfPath:        udfPath,
+		args:           args,
+		token:          token,
+		subscribers:    map[uint64]struct{}{subID: {}},
+		pendingInitial: map[uint64]struct{}{subID: {}},
 	}
 
 	var msg *protocol.ModifyQuerySetMessage
@@ -275,6 +280,7 @@ func (c *Core) unsubscribe(subID uint64, emitWire bool) (*protocol.ModifyQuerySe
 	}
 	delete(c.subToQuery, subID)
 	delete(q.subscribers, subID)
+	delete(q.pendingInitial, subID)
 	if len(q.subscribers) > 0 {
 		return nil, true
 	}
@@ -332,9 +338,9 @@ func (c *Core) prepareRequest(
 	return req
 }
 
-func (c *Core) hasAttemptedIncompleteRequests() bool {
+func (c *Core) hasAttemptedRequests() bool {
 	for _, req := range c.requests {
-		if req.EverAttempted && req.Status != StatusCompleted {
+		if req.EverAttempted {
 			return true
 		}
 	}
@@ -447,6 +453,19 @@ func (c *Core) applyTransition(tr protocol.TransitionMessage, currentAuthEpoch u
 	}
 	c.syncBarrierActive = false
 
+	updates := c.projectQueryUpdates(currentAuthEpoch, tr.EndVersion.Identity)
+	completed := c.finalizeCompletedMutations(tr.EndVersion.TS)
+	snap := c.buildSnapshot(currentAuthEpoch)
+	return transitionDelta{
+		subUpdates: updates,
+		snapshot:   snap,
+		completed:  completed,
+		logLines:   logs,
+		crossed:    true,
+	}, nil
+}
+
+func (c *Core) projectQueryUpdates(currentAuthEpoch uint64, identityVer uint32) []subUpdate {
 	var updates []subUpdate
 	for wireID, q := range c.queriesByWireID {
 		outcome, hasRemote := c.remoteQuerySet[wireID]
@@ -458,12 +477,18 @@ func (c *Core) applyTransition(tr protocol.TransitionMessage, currentAuthEpoch u
 		c.latestResults[q.createdSeq] = cachedResult{
 			outcome:   outcome,
 			authEpoch: currentAuthEpoch,
-			idVersion: tr.EndVersion.Identity,
+			idVersion: identityVer,
 		}
 		if changed {
 			for subID := range q.subscribers {
 				updates = append(updates, subUpdate{subID: subID, outcome: outcome})
 			}
+			clear(q.pendingInitial)
+		} else if len(q.pendingInitial) > 0 {
+			for subID := range q.pendingInitial {
+				updates = append(updates, subUpdate{subID: subID, outcome: outcome})
+			}
+			clear(q.pendingInitial)
 		}
 	}
 	slices.SortFunc(updates, func(a, b subUpdate) int {
@@ -475,16 +500,21 @@ func (c *Core) applyTransition(tr protocol.TransitionMessage, currentAuthEpoch u
 		}
 		return 0
 	})
+	return updates
+}
 
-	completed := c.finalizeCompletedMutations(tr.EndVersion.TS)
+func (c *Core) publishRemoteForPending(currentAuthEpoch uint64) transitionDelta {
+	if !c.barrierSatisfied() {
+		return transitionDelta{}
+	}
+	c.syncBarrierActive = false
+	updates := c.projectQueryUpdates(currentAuthEpoch, c.remoteVersion.Identity)
 	snap := c.buildSnapshot(currentAuthEpoch)
 	return transitionDelta{
 		subUpdates: updates,
 		snapshot:   snap,
-		completed:  completed,
-		logLines:   logs,
 		crossed:    true,
-	}, nil
+	}
 }
 
 func (c *Core) finalizeCompletedMutations(visibleTS protocol.Timestamp) []completedWaiter {

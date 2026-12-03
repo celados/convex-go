@@ -106,11 +106,11 @@ func WithLogger(logger *slog.Logger) Option {
 	}
 }
 
-// WithMaxMessageBytes overrides the WebSocket read frame limit (default 64 MiB).
+// WithMaxMessageBytes overrides the WebSocket read frame limit (default 64 MiB; -1 disables the limit).
 func WithMaxMessageBytes(n int64) Option {
 	return func(cfg *clientConfig) error {
-		if n <= 0 {
-			return fmt.Errorf("%w: maxMessageBytes must be positive", ErrInvalidConfig)
+		if n != -1 && n <= 0 {
+			return fmt.Errorf("%w: maxMessageBytes must be positive or -1", ErrInvalidConfig)
 		}
 		cfg.maxMessageBytes = n
 		return nil
@@ -139,7 +139,8 @@ func WithAuthFetchTimeout(d time.Duration) Option {
 	}
 }
 
-// WithInactivityCheck overrides the inactivity check interval (default 5s).
+// WithInactivityCheck validates and records an inactivity check interval (default 5s).
+// Inactivity expiration itself runs on an exact resettable timer firing at inactivityTimeout.
 func WithInactivityCheck(d time.Duration) Option {
 	return func(cfg *clientConfig) error {
 		if d <= 0 {

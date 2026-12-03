@@ -117,6 +117,7 @@ type Config struct {
 	NewSessionID         func() string
 	AuthSource           AuthSourceKind
 	InitialToken         protocol.AuthToken
+	InitialNextRequestID uint32
 	AuthRetryBudget      int
 	StaticAuthErrorLimit int
 	DialTimeout          time.Duration
@@ -147,6 +148,7 @@ type Session struct {
 	readActive  bool
 	writeActive bool
 
+	authBackoff           backoff.Backoff
 	authRetryCount        int
 	consecutiveAuthErrors int
 
@@ -340,14 +342,18 @@ func NewSession(cfg Config) *Session {
 		initAuthState = PublicAuthAuthenticated
 	}
 
+	core := NewCore()
+	core.nextRequestID = cfg.InitialNextRequestID
+
 	return &Session{
 		cfg:             cfg,
-		core:            NewCore(),
+		core:            core,
 		phase:           PhaseDialing,
 		authResolution:  AuthResolved,
 		authSource:      cfg.AuthSource,
 		desiredStatic:   cfg.InitialToken.Clone(),
 		activeToken:     protocol.NoToken(),
+		authBackoff:     cfg.Backoff,
 		connID:          1,
 		authEpoch:       1,
 		sessionID:       cfg.SessionID,
@@ -559,7 +565,7 @@ func (s *Session) Step(ev Event) []Effect {
 		)
 
 	case EvBackoffResetFired:
-		if e.ConnID != s.connID || s.phase != PhaseConnected || !s.core.barrierSatisfied() {
+		if e.ConnID != s.connID || s.phase != PhaseConnected || s.authResolution != AuthResolved || !s.core.barrierSatisfied() {
 			return nil
 		}
 		s.cfg.Backoff.Reset()
@@ -583,14 +589,17 @@ func (s *Session) Step(ev Event) []Effect {
 		req := s.core.prepareRequest(e.Type, e.UdfPath, e.Args, s.authEpoch)
 		s.activeWaiters[req.WaiterID] = struct{}{}
 		eff = append(eff, EffRequestCreated{WaiterID: req.WaiterID})
-		if s.phase == PhaseConnected && req.RequestIDAssigned {
-			s.outbox = append(s.outbox, &OutboxEntry{
-				Kind:      FrameRequest,
-				WaiterID:  req.WaiterID,
-				RequestID: req.RequestID,
-				AuthEpoch: req.AuthEpoch,
-				Message:   req.buildWireMessage(),
-			})
+		if s.phase == PhaseConnected {
+			if req.RequestIDAssigned {
+				s.outbox = append(s.outbox, &OutboxEntry{
+					Kind:      FrameRequest,
+					WaiterID:  req.WaiterID,
+					RequestID: req.RequestID,
+					AuthEpoch: req.AuthEpoch,
+					Message:   req.buildWireMessage(),
+				})
+			}
+			eff = append(eff, s.maybeRotateSessionOnDrain()...)
 		}
 
 	case EvCancelWaiter:
@@ -634,7 +643,7 @@ func (s *Session) appendQueryModification(msg protocol.ModifyQuerySetMessage) {
 }
 
 func (s *Session) handleSubscribe(e EvSubscribe) []Effect {
-	allowCache := s.phase == PhaseConnected && s.authResolution == AuthResolved
+	allowCache := s.phase == PhaseConnected && (s.authResolution == AuthResolved || s.authResolution == AuthRetrying)
 	subID, cached, msg, err := s.core.subscribe(e.UdfPath, e.Args, s.phase == PhaseConnected, allowCache, s.authEpoch)
 	if err != nil {
 		return []Effect{EffLog{Level: "error", Message: "subscribe query token error", ErrType: fmt.Sprintf("%T", err)}}
@@ -671,6 +680,7 @@ func (s *Session) handleSetAuthStatic(tok protocol.AuthToken) []Effect {
 	s.desiredStatic = tok.Clone()
 	s.authGen++
 	s.authEpoch++
+	s.authBackoff.Reset()
 	s.consecutiveAuthErrors = 0
 	s.authRetryCount = 0
 	s.core.clearLatestResults()
@@ -690,7 +700,7 @@ func (s *Session) handleSetAuthStatic(tok protocol.AuthToken) []Effect {
 		eff = append(eff, EffStopTimer{Kind: TimerAuthFetch}, EffStopTimer{Kind: TimerAuthRetry})
 		eff = append(eff, s.failStaleEpochPoint1()...)
 		if s.authResolution != AuthResolved {
-			s.resolveAuthFence(tok)
+			eff = append(eff, s.resolveAuthFence(tok)...)
 		} else {
 			s.enqueueAuthenticate(tok)
 		}
@@ -706,6 +716,7 @@ func (s *Session) handleSetAuthFetcher() []Effect {
 	s.desiredStatic = protocol.NoToken()
 	s.authGen++
 	s.authEpoch++
+	s.authBackoff.Reset()
 	s.consecutiveAuthErrors = 0
 	s.authRetryCount = 0
 	s.core.clearLatestResults()
@@ -745,6 +756,7 @@ func (s *Session) handleAuthOutcome(success bool, tok protocol.AuthToken, errTyp
 			// Clear any anonymous-phase query cache on recovery without splitting the active fetcher's authEpoch.
 			s.core.clearLatestResults()
 		}
+		s.authBackoff.Reset()
 		s.authRetryCount = 0
 		s.consecutiveAuthErrors = 0
 		newAuthState := s.authStateForToken(tok)
@@ -752,7 +764,7 @@ func (s *Session) handleAuthOutcome(success bool, tok protocol.AuthToken, errTyp
 		if s.phase == PhaseHandshaking {
 			eff = append(eff, s.replayAndEnterConnected(tok, AuthResolved)...)
 		} else {
-			s.resolveAuthFence(tok)
+			eff = append(eff, s.resolveAuthFence(tok)...)
 			s.authResolution = AuthResolved
 			eff = append(eff, s.emitConnEvent(PublicConnected, newAuthState)...)
 		}
@@ -765,23 +777,17 @@ func (s *Session) handleAuthOutcome(success bool, tok protocol.AuthToken, errTyp
 	}
 	eff = append(eff, EffLog{Level: "warn", Message: "auth token fetch failed", ErrType: errType})
 
-	// On handshake failure, advance authEpoch so any pre-disconnect requests bound to an older
-	// credential fail safely instead of waiting under the failed handshake.
-	// On runtime AuthResolving failure, authEpoch already advanced when installing the fetcher;
-	// keep fence-queued requests in the current fetcher's epoch so recovery can flush them cleanly.
-	if s.phase == PhaseHandshaking {
-		s.authEpoch++
-		s.core.clearLatestResults()
-	}
+	// Clear stale authenticated query cache while falling back to AuthRetrying,
+	// keeping authEpoch unchanged so same-fetcher in-flight requests remain fenced until recovery.
+	s.core.clearLatestResults()
 	s.authRetryCount++
 
 	if s.phase == PhaseHandshaking {
 		eff = append(eff, s.replayAndEnterConnected(protocol.NoToken(), AuthRetrying)...)
-		// Raise authFence immediately behind ModifyQuerySet{0->1} so subsequent Mutations/Actions
-		// wait cleanly rather than running anonymously (N4).
-		s.fenceActive = true
-		s.fenceIdx = len(s.outbox)
-		delay := s.cfg.Backoff.Fail()
+		if s.authRetryCount >= s.cfg.AuthRetryBudget {
+			eff = append(eff, s.failFencedRequestsWithError(FailAuthFailed)...)
+		}
+		delay := s.authBackoff.Fail()
 		eff = append(eff, EffArmTimer{Kind: TimerAuthRetry, ConnID: s.connID, Gen: s.authGen, Delay: delay})
 		return eff
 	}
@@ -794,7 +800,7 @@ func (s *Session) handleAuthOutcome(success bool, tok protocol.AuthToken, errTyp
 	if s.pubAuthState != PublicAuthFailed {
 		eff = append(eff, s.emitConnEvent(PublicConnected, PublicAuthFailed)...)
 	}
-	delay := s.cfg.Backoff.Fail()
+	delay := s.authBackoff.Fail()
 	eff = append(eff, EffArmTimer{Kind: TimerAuthRetry, ConnID: s.connID, Gen: s.authGen, Delay: delay})
 	return eff
 }
@@ -827,10 +833,10 @@ func (s *Session) beginAuthResolution(revoke bool) {
 	s.fenceIdx = len(s.outbox)
 }
 
-func (s *Session) resolveAuthFence(tok protocol.AuthToken) {
+func (s *Session) resolveAuthFence(tok protocol.AuthToken) []Effect {
 	if !s.fenceActive {
 		s.enqueueAuthenticate(tok)
-		return
+		return nil
 	}
 	if tok.Kind() != protocol.AuthKindNone {
 		baseVer := s.core.identityVersion
@@ -846,9 +852,24 @@ func (s *Session) resolveAuthFence(tok protocol.AuthToken) {
 			},
 		}
 		s.outbox = slices.Insert(s.outbox, s.fenceIdx, entry)
+		s.fenceActive = false
+		s.fenceIdx = 0
+		return nil
 	}
 	s.fenceActive = false
 	s.fenceIdx = 0
+	if !s.core.barrierSatisfied() {
+		return nil
+	}
+	delta := s.core.publishRemoteForPending(s.authEpoch)
+	var eff []Effect
+	for _, u := range delta.subUpdates {
+		eff = append(eff, EffNotifySubscriber{SubscriberID: u.subID, Outcome: u.outcome})
+	}
+	if len(delta.subUpdates) > 0 || len(delta.snapshot) > 0 {
+		eff = append(eff, EffNotifyWatchAll{Snapshot: delta.snapshot})
+	}
+	return eff
 }
 
 func (s *Session) enqueueAuthenticate(tok protocol.AuthToken) {
@@ -933,6 +954,13 @@ func (s *Session) replayAndEnterConnected(tok protocol.AuthToken, targetAuthRes 
 		Identity: s.core.identityVersion,
 	}
 	s.core.syncBarrierActive = true
+
+	// On handshake failure, place authFence strictly after ModifyQuerySet{0->1} and
+	// before replayed requests so public queries proceed while requests wait for auth recovery.
+	if targetAuthRes == AuthRetrying {
+		s.fenceActive = true
+		s.fenceIdx = len(s.outbox)
+	}
 
 	// Replay ongoing same-epoch mutations and unsent actions sorted ascending by WaiterID.
 	for _, req := range s.core.sortedRequests() {
@@ -1026,7 +1054,7 @@ func (s *Session) failFencedRequestsWithError(kind RequestFailureKind) []Effect 
 	kept := slices.Clone(s.outbox[:s.fenceIdx])
 	for _, entry := range s.outbox[s.fenceIdx:] {
 		if entry.Kind == FrameRequest {
-			if req, ok := s.core.requests[entry.WaiterID]; ok && !req.EverAttempted {
+			if req, ok := s.core.requests[entry.WaiterID]; ok && req.Status != StatusCompleted && (!req.EverAttempted || kind == FailAuthFailed) {
 				s.core.removeRequest(req)
 				eff = append(eff, s.notifyIfActive(req.WaiterID, RequestOutcome{Kind: kind})...)
 				continue
@@ -1086,7 +1114,7 @@ func (s *Session) handleServerMessage(msg protocol.ServerMessage) []Effect {
 			for _, c := range delta.completed {
 				eff = append(eff, s.notifyIfActive(c.waiterID, c.outcome)...)
 			}
-			if s.cfg.Backoff.Failures() > 0 {
+			if s.authResolution == AuthResolved && s.cfg.Backoff.Failures() > 0 {
 				eff = append(eff, EffArmTimer{Kind: TimerBackoffReset, ConnID: s.connID, Delay: s.cfg.BackoffResetWindow})
 			}
 			eff = append(eff, s.maybeRotateSessionOnDrain()...)
@@ -1134,7 +1162,7 @@ func (s *Session) maybeRotateSessionOnDrain() []Effect {
 	if !s.core.rotatingSession || s.phase != PhaseConnected {
 		return nil
 	}
-	if s.core.hasAttemptedIncompleteRequests() {
+	if s.core.hasAttemptedRequests() {
 		return nil
 	}
 	if s.cfg.NewSessionID != nil {
@@ -1206,12 +1234,14 @@ func (s *Session) onDisconnect() []Effect {
 	s.core.syncBarrierActive = false
 	s.activeToken = protocol.NoToken()
 
-	if s.core.rotatingSession && !s.core.hasAttemptedIncompleteRequests() {
+	if s.core.rotatingSession && !s.core.hasAttemptedRequests() {
 		// Reassign all remaining queued requests cleanly under the new sessionId on Replay.
 		clear(s.core.reqByWireID)
 		for _, req := range s.core.requests {
-			req.RequestIDAssigned = false
-			req.RequestID = 0
+			if req.Status != StatusCompleted && !req.EverAttempted {
+				req.RequestIDAssigned = false
+				req.RequestID = 0
+			}
 		}
 		s.core.nextRequestID = 0
 		s.core.rotatingSession = false

@@ -100,4 +100,16 @@ func TestDecodeValue(t *testing.T) {
 	if err := convex.DecodeValue(convex.Float64(math.NaN()), &n); err == nil {
 		t.Fatal("expected error decoding NaN into int")
 	}
+
+	// Self-referential slice / Args map must fail with nesting depth error instead of stack overflow.
+	cycSlice := make([]any, 1)
+	cycSlice[0] = cycSlice
+	if _, err := convex.ToValue(cycSlice); err == nil {
+		t.Fatal("expected error encoding cyclic slice")
+	}
+	cycMap := convex.Args{}
+	cycMap["self"] = cycMap
+	if _, err := convex.ToValue(cycMap); err == nil {
+		t.Fatal("expected error encoding cyclic Args map")
+	}
 }

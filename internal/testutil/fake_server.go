@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -78,6 +79,8 @@ type FakeConvexServer struct {
 	lastConnBySess          map[string]uint32
 	mutationCache           map[sessionReqKey]protocol.MutationResponseMessage
 	actionExecuted          map[sessionReqKey]ExecutionRecord
+	actionOpExecuted        map[string]ExecutionRecord
+	mutationExecCount       atomic.Int64
 	executions              []ExecutionRecord
 	violations              []string
 	traceRing               []string
@@ -97,11 +100,12 @@ type FakeConvexServer struct {
 func NewFakeConvexServer(t testing.TB) *FakeConvexServer {
 	t.Helper()
 	fs := &FakeConvexServer{
-		activeConns:     make(map[uint64]*fakeConn),
-		lastConnBySess:  make(map[string]uint32),
-		mutationCache:   make(map[sessionReqKey]protocol.MutationResponseMessage),
-		actionExecuted:  make(map[sessionReqKey]ExecutionRecord),
-		maxTraceEntries: 512,
+		activeConns:      make(map[uint64]*fakeConn),
+		lastConnBySess:   make(map[string]uint32),
+		mutationCache:    make(map[sessionReqKey]protocol.MutationResponseMessage),
+		actionExecuted:   make(map[sessionReqKey]ExecutionRecord),
+		actionOpExecuted: make(map[string]ExecutionRecord),
+		maxTraceEntries:  512,
 	}
 	fs.srv = httptest.NewServer(http.HandlerFunc(fs.handleHTTP))
 	t.Cleanup(func() {
@@ -561,6 +565,7 @@ func (fs *FakeConvexServer) handleMutation(ctx context.Context, fc *fakeConn, m 
 
 	fs.mu.Lock()
 	fs.mutationCache[key] = resp
+	fs.mutationExecCount.Add(1)
 	trBefore := fs.transitionBeforeMutResp
 	fs.mu.Unlock()
 
@@ -603,9 +608,22 @@ func (fs *FakeConvexServer) handleAction(ctx context.Context, fc *fakeConn, m pr
 		Identity:  tok.Clone(),
 	}
 
+	var opID string
+	if mObj, ok := m.Args.ObjectVal(); ok {
+		if rawOp, hasOp := mObj["opId"]; hasOp {
+			opID, _ = rawOp.StringVal()
+		}
+	}
+
 	fs.mu.Lock()
 	if prev, dup := fs.actionExecuted[key]; dup {
 		fs.addViolationLocked(fmt.Sprintf("duplicate Action execution for (%s, requestId=%d, prevConn=%d, newConn=%d)", sessID, m.RequestID, prev.ConnID, fc.id))
+	}
+	if opID != "" {
+		if prev, dup := fs.actionOpExecuted[opID]; dup {
+			fs.addViolationLocked(fmt.Sprintf("cross-session duplicate Action execution for opId=%q (prevSess=%s/req=%d, newSess=%s/req=%d)", opID, prev.SessionID, prev.RequestID, sessID, m.RequestID))
+		}
+		fs.actionOpExecuted[opID] = rec
 	}
 	fs.actionExecuted[key] = rec
 	fs.executions = append(fs.executions, rec)
@@ -761,6 +779,11 @@ func (fs *FakeConvexServer) ActiveConnCount() int {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	return len(fs.activeConns)
+}
+
+// MutationExecCount returns the number of unique non-deduped mutations executed by the server.
+func (fs *FakeConvexServer) MutationExecCount() int64 {
+	return fs.mutationExecCount.Load()
 }
 
 // Executions returns a snapshot of all recorded Query/Mutation/Action executions.

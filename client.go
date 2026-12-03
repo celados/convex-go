@@ -208,6 +208,8 @@ func (c *Client) Close() error {
 		c.rootCancel()
 		<-c.loopDone
 		c.internalWG.Wait()
+		// Close any connection sent concurrently into buffered c.events right as loopDone closed.
+		c.drainQueuedDialConns()
 	})
 	return nil
 }
@@ -794,6 +796,10 @@ func (c *Client) runEffects(effects []csync.Effect) bool {
 }
 
 func (c *Client) cancelConnHandle(connID uint64) {
+	if c.authFetchCancel != nil {
+		c.authFetchCancel()
+		c.authFetchCancel = nil
+	}
 	h, ok := c.conns[connID]
 	if !ok {
 		return
@@ -865,7 +871,7 @@ func (c *Client) runDial(h *connHandle, cfg transport.DialConfig) {
 	defer c.internalWG.Done()
 	conn, depWarn, err := c.dialer.Dial(h.ctx, cfg)
 	if err != nil {
-		c.sendEvent(csync.EvDialFailed{ConnID: h.id, Reason: fmt.Sprintf("%T", err)})
+		c.sendEvent(csync.EvDialFailed{ConnID: h.id, Reason: transport.ClassifyDialError(err)})
 		return
 	}
 	// Late dial completion after DialTimeout / Close canceled h.ctx (M3 / N5):
@@ -931,6 +937,19 @@ func (c *Client) stopTimer(kind csync.TimerKind) {
 	slot.ch = nil
 }
 
+func (c *Client) drainQueuedDialConns() {
+	for {
+		select {
+		case ev := <-c.events:
+			if d, ok := ev.(evDialConnectedInternal); ok && d.conn != nil {
+				_ = d.conn.CloseNow()
+			}
+		default:
+			return
+		}
+	}
+}
+
 func (c *Client) cleanupOnLoopExit() {
 	for i := range c.timers {
 		c.stopTimer(csync.TimerKind(i))
@@ -943,18 +962,7 @@ func (c *Client) cleanupOnLoopExit() {
 		c.cancelConnHandle(id)
 	}
 
-	// Drain any queued evDialConnectedInternal connections so no sockets leak across Close.
-	for {
-		select {
-		case ev := <-c.events:
-			if d, ok := ev.(evDialConnectedInternal); ok && d.conn != nil {
-				_ = d.conn.CloseNow()
-			}
-		default:
-			goto drained
-		}
-	}
-drained:
+	c.drainQueuedDialConns()
 
 	for id, box := range c.subs {
 		box.Close(ErrClientClosed)

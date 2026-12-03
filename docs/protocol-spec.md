@@ -218,7 +218,7 @@ There is **exactly one** ordered outbound queue (`outbox []outboundEntry`), owne
 - **`RequestManager`, Sticky `everAttempted` (N2) & Session Rotation (N7)**:
   - Outside `PhaseConnected`, `Mutation`/`Action` mutations record requests in `RequestManager` ONLY without appending to `outbox`.
   - **Sticky `everAttempted`**: Every `Request` has a monotonic `everAttempted bool` initialized `false`. It becomes `true` the instant its frame is handed over unbuffered `writeCh` to `writePump`, and is **NEVER reset** across reconnects.
-  - **`requestId` Rotation Guard (N7)**: When `nextRequestID >= math.MaxUint32 - 1024`, set `rotatingSession = true`: new `Mutation`/`Action` requests queue in `Core` with `requestIdAssigned = false` (no wire `requestId` allocated yet). Once zero tracked requests satisfy `everAttempted && status != Completed`, `Session` generates a new `sessionId` UUIDv4, triggers teardown/reconnect (`OnDisconnect` resets `nextRequestID = 0`), and `Replay` assigns `0, 1, ...` to the queued requests.
+  - **`requestId` Rotation Guard (N7)**: When `nextRequestID >= math.MaxUint32 - 1024`, set `rotatingSession = true`: new `Mutation`/`Action` requests queue in `Core` with `requestIdAssigned = false` (no wire `requestId` allocated yet). Whenever `PhaseConnected` has zero tracked requests with `everAttempted == true` (including `Completed` `Mutation`s still awaiting a qualifying `Transition`), `Session` immediately triggers rotation (`EvRequest` and `Transition` completion both evaluate rotation), generates a new `sessionId` UUIDv4, triggers teardown/reconnect (`OnDisconnect` resets `nextRequestID = 0` only when no attempted requests exist), and `Replay` assigns `0, 1, ...` to queued unnumbered requests.
   - `MutationResponse`: observe `msg.TS`; ignore unknown or already `Completed` IDs; error on `Type != Mutation`; record `Value`/`TS`/`Completed`. Error results complete immediately; success completes immediately iff `!syncBarrierActive && (msg.TS == nil || remoteVersion.TS >= *msg.TS)`, otherwise waits for a qualifying `Transition` past `syncBarrier`.
   - `ActionResponse`: ignore unknown/completed IDs; error on `Type != Action`; complete immediately.
 
@@ -245,25 +245,15 @@ There is **exactly one** ordered outbound queue (`outbox []outboundEntry`), owne
    - Enqueues `Authenticate{baseVersion: 0, token: authDecision}` if non-None (`identityVersion = 1`, else `0`).
    - Unconditionally enqueues `ModifyQuerySet{baseVersion: 0, newVersion: 1, modifications}` and sets `querySetVersion = 1`.
    - Sets `syncBarrier = {querySet: 1, identity: identityVersion}`, `syncBarrierActive = true`.
-   - Enqueues eligible ongoing requests (unsent `Action`s with `!everAttempted` + same-epoch `Mutation`s, assigning `requestId`s to any unnumbered rotation-queued requests) in ascending order strictly after `ModifyQuerySet`.
-
-## 7. Authentication, Acting-As Identity & Credential Redaction
-
-### 7.1 `AuthToken`, `UserIdentity` & `authEpoch`
-
-- `AuthToken` is opaque; constructed only via `UserToken(jwt)`, `AdminToken(deployKey, actingAs)`, `NoToken()`.
-- `UserIdentity` validated via `NewUserIdentity(UserIdentityInput)`: requires non-empty `TokenIdentifier` OR both non-empty `Issuer` and `Subject` (normalized to `Issuer + "|" + Subject`); encodes 21 optional standard camelCase fields (`nil` omitted, `""` / `false` preserved) and flattens non-colliding `CustomClaims` keys to the top level of `acting_as`.
-- **`authEpoch` Rules (N8)**:
-  - Starts at `1`.
-  - Increments by `1` ONLY on:
-    1. Replacing the desired auth source (`SetAuth`, `ClearAuth`, `SetAdminAuth`, `SetAuthFetcher`).
-    2. `AuthFetcher` failing / panicking / timing out and transitioning into `AuthRetrying` fallback.
-    3. Recovering from `AuthRetrying` back to a non-None `AuthToken`.
-  - Does NOT increment when the same `AuthFetcher` succeeds with a refreshed token. **Explicit Limitation**: returning a different user identity from the *same* installed `AuthFetcher` callback does not increment `authEpoch`; callers switching logical users MUST invoke `SetAuthFetcher`, `SetAuth`, or `ClearAuth`.
+   - **On Reconnect (`Replay`)**: Clear `outbox` and fail incomplete prior-epoch requests; if `targetAuthRes == AuthRetrying`, raise `authFence` strictly after `ModifyQuerySet{0->1}` and BEFORE any replayed same-epoch `FrameRequest`s so in-flight `Mutation`s from prior connections remain fenced until auth recovery rather than executing anonymously or falsely failing with `ErrAuthChanged`.
+  - **`authEpoch` Rules (N8)**:
+    - Starts at `1`.
+    - Increments by `1` ONLY when replacing the desired auth source (`SetAuth`, `ClearAuth`, `SetAdminAuth`, `SetAuthFetcher`).
+    - Does NOT increment on `AuthFetcher` transient failures during handshake or runtime refresh, nor on recovery back to a valid token — keeping same-fetcher pending/replayed requests in the same `authEpoch` so auth retry recovery executes them cleanly without spurious `ErrAuthChanged` errors. **Explicit Limitation**: returning a different user identity from the *same* installed `AuthFetcher` callback does not increment `authEpoch`; callers switching logical users MUST invoke `SetAuthFetcher`, `SetAuth`, or `ClearAuth`.
 
 ### 7.2 Auth Failure Policy & Credential Redaction
 
 - **Dynamic Fetcher Failure (`AuthRetrying`, N4)**:
-  - On `AuthFetcher` error, panic, timeout, or invalid token: log fixed diagnostic + `%T` error type ONLY (never `err.Error()` or panic value), increment `authEpoch`, clear `latestResults`, emit `AuthStateFailed`, keep `authFence` raised (so public queries run while new Mutations/Actions stay fenced rather than executing anonymously), and retry `fetcher(ctx, true)` on exponential backoff up to `authRetryBudget` (default `3`). When budget exhausts, fail fenced queued requests with `ErrAuthFailed` while keeping `authFence` up and retrying at capped backoff until recovery or caller changes auth.
-- **Static `AuthError` Storm Protection (H6)**: Each `AuthError` increments `consecutiveAuthErrors` and emits `AuthStateFailed` without resetting backoff. For static auth sources, reaching `consecutiveAuthErrors >= 3` fails all pending requests with `ErrAuthFailed` while exponential backoff continues up to `maxBackoff` until auth changes or client closes.
+  - On `AuthFetcher` error, panic, timeout, or invalid token (whether during initial handshake or runtime resolution): log fixed diagnostic + `%T` error type ONLY (never `err.Error()` or panic value), clear `latestResults`, emit `AuthStateFailed`, keep `authEpoch` unchanged, keep `authFence` raised after `ModifyQuerySet{0->1}` (so public queries proceed cleanly while requests stay fenced until recovery), and retry `fetcher(ctx, true)` on an **independent `authBackoff`** schedule (isolated from transport dial backoff and immune to `backoffResetWindow`) up to `authRetryBudget` (default `3`). When budget exhausts, fail fenced incomplete requests with `ErrAuthFailed` while keeping `authFence` up and retrying at capped `authBackoff` until recovery or caller changes auth.
+- **Static `AuthError` Storm Protection (H6)**: Each `AuthError` increments `consecutiveAuthErrors` and emits `AuthStateFailed` without resetting transport backoff. For static auth sources, reaching `consecutiveAuthErrors >= 3` fails all pending requests with `ErrAuthFailed` while exponential backoff continues up to `maxBackoff` until auth changes or client closes.
 - **Credential Redaction (M5)**: `AuthToken`, `Authenticate`, `ClientMessage`, and `outboundFrame` implement `String()`, `GoString()`, and `slog.LogValuer` returning `<redacted>` for secrets. No error string or `slog` record may ever emit JWTs, deploy keys, or arbitrary `AuthFetcher` error strings.

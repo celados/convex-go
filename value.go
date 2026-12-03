@@ -155,7 +155,16 @@ func ArgsFromValues(m map[string]Value) Args {
 	return out
 }
 
+const maxArgDepth = 64
+
 func argsToProtocolObject(args Args) (protocol.Value, error) {
+	return argsToProtocolObjectDepth(args, 0)
+}
+
+func argsToProtocolObjectDepth(args Args, depth int) (protocol.Value, error) {
+	if depth > maxArgDepth {
+		return protocol.Value{}, fmt.Errorf("convex: maximum argument nesting depth (%d) exceeded (possible cycle)", maxArgDepth)
+	}
 	if len(args) == 0 {
 		return protocol.Object(nil), nil
 	}
@@ -164,7 +173,7 @@ func argsToProtocolObject(args Args) (protocol.Value, error) {
 		if err := protocol.CheckValidFieldName(k); err != nil {
 			return protocol.Value{}, err
 		}
-		pv, err := toProtocolValue(raw)
+		pv, err := toProtocolValueDepth(raw, depth+1)
 		if err != nil {
 			return protocol.Value{}, fmt.Errorf("convex: arg %q: %w", k, err)
 		}
@@ -177,14 +186,17 @@ func argsToProtocolObject(args Args) (protocol.Value, error) {
 // int/int8/int16/int32/uint8/uint16/uint32 -> Float64 (rejecting |int| >= 2^53),
 // while bare/named int64, uint64, uint, and structs are explicitly rejected.
 func ToValue(x any) (Value, error) {
-	pv, err := toProtocolValue(x)
+	pv, err := toProtocolValueDepth(x, 0)
 	if err != nil {
 		return Value{}, err
 	}
 	return Value{raw: pv}, nil
 }
 
-func toProtocolValue(x any) (protocol.Value, error) {
+func toProtocolValueDepth(x any, depth int) (protocol.Value, error) {
+	if depth > maxArgDepth {
+		return protocol.Value{}, fmt.Errorf("convex: maximum argument nesting depth (%d) exceeded (possible cycle)", maxArgDepth)
+	}
 	if x == nil {
 		return protocol.Null(), nil
 	}
@@ -205,7 +217,7 @@ func toProtocolValue(x any) (protocol.Value, error) {
 	case []byte:
 		return protocol.Bytes(v), nil
 	case Args:
-		return argsToProtocolObject(v)
+		return argsToProtocolObjectDepth(v, depth)
 	}
 
 	rv := reflect.ValueOf(x)
@@ -236,27 +248,9 @@ func toProtocolValue(x any) (protocol.Value, error) {
 			reflect.Copy(reflect.ValueOf(b), rv)
 			return protocol.Bytes(b), nil
 		}
-		n := rv.Len()
-		elems := make([]protocol.Value, n)
-		for i := 0; i < n; i++ {
-			elem, err := toProtocolValue(rv.Index(i).Interface())
-			if err != nil {
-				return protocol.Value{}, fmt.Errorf("index %d: %w", i, err)
-			}
-			elems[i] = elem
-		}
-		return protocol.Array(elems...), nil
+		return encodeReflectSequence(rv, depth)
 	case reflect.Array:
-		n := rv.Len()
-		elems := make([]protocol.Value, n)
-		for i := 0; i < n; i++ {
-			elem, err := toProtocolValue(rv.Index(i).Interface())
-			if err != nil {
-				return protocol.Value{}, fmt.Errorf("index %d: %w", i, err)
-			}
-			elems[i] = elem
-		}
-		return protocol.Array(elems...), nil
+		return encodeReflectSequence(rv, depth)
 	case reflect.Map:
 		if rv.Type().Key().Kind() != reflect.String {
 			return protocol.Value{}, fmt.Errorf("convex: map key type %s must be string", rv.Type().Key())
@@ -271,7 +265,7 @@ func toProtocolValue(x any) (protocol.Value, error) {
 			if err := protocol.CheckValidFieldName(k); err != nil {
 				return protocol.Value{}, err
 			}
-			val, err := toProtocolValue(iter.Value().Interface())
+			val, err := toProtocolValueDepth(iter.Value().Interface(), depth+1)
 			if err != nil {
 				return protocol.Value{}, fmt.Errorf("field %q: %w", k, err)
 			}
@@ -283,6 +277,19 @@ func toProtocolValue(x any) (protocol.Value, error) {
 	default:
 		return protocol.Value{}, fmt.Errorf("convex: unsupported Args value type %s", rv.Type())
 	}
+}
+
+func encodeReflectSequence(rv reflect.Value, depth int) (protocol.Value, error) {
+	n := rv.Len()
+	elems := make([]protocol.Value, n)
+	for i := 0; i < n; i++ {
+		elem, err := toProtocolValueDepth(rv.Index(i).Interface(), depth+1)
+		if err != nil {
+			return protocol.Value{}, fmt.Errorf("index %d: %w", i, err)
+		}
+		elems[i] = elem
+	}
+	return protocol.Array(elems...), nil
 }
 
 // DecodeValue decodes a Convex Value into a Go pointer target.

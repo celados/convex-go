@@ -15,7 +15,7 @@ import (
 
 const (
 	// DefaultClientID identifies this SDK on the WebSocket HTTP upgrade request.
-	DefaultClientID = "go-0.1.0"
+	DefaultClientID = "go-dev"
 	// DefaultMaxMessageBytes bounds incoming WebSocket frames (64 MiB).
 	DefaultMaxMessageBytes int64 = 64 << 20
 
@@ -71,13 +71,40 @@ func DeploymentToWSURL(rawURL string) (string, error) {
 	default:
 		return "", fmt.Errorf("%w: unsupported scheme %q", ErrInvalidDeploymentURL, u.Scheme)
 	}
-	basePath := strings.TrimRight(u.Path, "/")
-	if strings.HasSuffix(basePath, "/api/sync") {
-		u.Path = basePath
-	} else {
-		u.Path = basePath + "/api/sync"
-	}
+	u.Path = "/api/sync"
+	u.RawPath = ""
+	u.Fragment = ""
+	u.RawFragment = ""
 	return u.String(), nil
+}
+
+type dialStageError struct {
+	stage string
+	err   error
+}
+
+func (e dialStageError) Error() string {
+	return fmt.Sprintf("convex: %s: %v", e.stage, e.err)
+}
+
+func (e dialStageError) Unwrap() error { return e.err }
+
+// ClassifyDialError returns a fixed, credential-free dial failure category string.
+func ClassifyDialError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.Canceled) {
+		return "ContextCanceled"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "ContextDeadlineExceeded"
+	}
+	var stage dialStageError
+	if errors.As(err, &stage) {
+		return stage.stage
+	}
+	return "DialError"
 }
 
 // DeprecationMessage extracts optional Convex server deprecation warnings from HTTP upgrade headers.

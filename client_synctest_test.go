@@ -87,9 +87,19 @@ func TestSyncInactivityTimeoutAndPingReset(t *testing.T) {
 func TestSyncBackoffDisciplineStabilityAndStaticAuthErrorStorm(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := context.Background()
+		var dialMu sync.Mutex
 		var dialTimes []time.Time
+		snapDialTimes := func() []time.Time {
+			dialMu.Lock()
+			defer dialMu.Unlock()
+			cp := make([]time.Time, len(dialTimes))
+			copy(cp, dialTimes)
+			return cp
+		}
 		dialer := testutil.NewMockDialer(func(attempt int, _ context.Context, cfg transport.DialConfig) (*testutil.MockConn, string, error) {
+			dialMu.Lock()
 			dialTimes = append(dialTimes, time.Now())
+			dialMu.Unlock()
 			if attempt <= 3 {
 				return nil, "", errors.New("dial error")
 			}
@@ -127,17 +137,18 @@ func TestSyncBackoffDisciplineStabilityAndStaticAuthErrorStorm(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(dialTimes) != 4 {
-			t.Fatalf("dialTimes count=%d, want 4", len(dialTimes))
+		dts := snapDialTimes()
+		if len(dts) != 4 {
+			t.Fatalf("dialTimes count=%d, want 4", len(dts))
 		}
 		// Gaps: 50ms, 100ms, 200ms (with jitter 0.5).
-		if g1 := dialTimes[1].Sub(dialTimes[0]); g1 != 50*time.Millisecond {
+		if g1 := dts[1].Sub(dts[0]); g1 != 50*time.Millisecond {
 			t.Fatalf("gap1=%v, want 50ms", g1)
 		}
-		if g2 := dialTimes[2].Sub(dialTimes[1]); g2 != 100*time.Millisecond {
+		if g2 := dts[2].Sub(dts[1]); g2 != 100*time.Millisecond {
 			t.Fatalf("gap2=%v, want 100ms", g2)
 		}
-		if g3 := dialTimes[3].Sub(dialTimes[2]); g3 != 200*time.Millisecond {
+		if g3 := dts[3].Sub(dts[2]); g3 != 200*time.Millisecond {
 			t.Fatalf("gap3=%v, want 200ms", g3)
 		}
 
@@ -160,8 +171,8 @@ func TestSyncBackoffDisciplineStabilityAndStaticAuthErrorStorm(t *testing.T) {
 		synctest.Wait()
 		time.Sleep(399 * time.Millisecond)
 		synctest.Wait()
-		if len(dialTimes) != 4 {
-			t.Fatalf("dial 5 fired early (%v) indicating Ping reset backoff", dialTimes)
+		if dtsBefore5 := snapDialTimes(); len(dtsBefore5) != 4 {
+			t.Fatalf("dial 5 fired early (%v) indicating Ping reset backoff", dtsBefore5)
 		}
 		time.Sleep(1 * time.Millisecond)
 		synctest.Wait()
@@ -223,14 +234,14 @@ func TestSyncBackoffDisciplineStabilityAndStaticAuthErrorStorm(t *testing.T) {
 		time.Sleep(1100 * time.Millisecond)
 		synctest.Wait()
 
-		beforeDisconnect := len(dialTimes)
+		beforeDisconnect := len(snapDialTimes())
 		tBefore := time.Now()
 		conn7.FailRead(errors.New("drop"))
 		synctest.Wait()
 		time.Sleep(50 * time.Millisecond)
 		synctest.Wait()
-		if len(dialTimes) != beforeDisconnect+1 {
-			t.Fatalf("expected reconnect after reset delay 50ms, dialTimes=%v (since %v)", dialTimes, tBefore)
+		if dtsAfter := snapDialTimes(); len(dtsAfter) != beforeDisconnect+1 {
+			t.Fatalf("expected reconnect after reset delay 50ms, dialTimes=%v (since %v)", dtsAfter, tBefore)
 		}
 	})
 }
@@ -950,6 +961,211 @@ func TestSyncSecretRedactionCanary(t *testing.T) {
 		logs := logBuf.String()
 		if strings.Contains(logs, jwtCanary) || strings.Contains(logs, adminCanary) {
 			t.Fatalf("secret canary leaked in logs:\n%s", logs)
+		}
+	})
+}
+
+func TestSyncMaxMessageBytesMinusOneAndOptionValidation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dialer := testutil.NewMockDialer(nil)
+		c, err := NewClient("https://example.convex.cloud", synctestClientOpts(dialer, WithMaxMessageBytes(-1))...)
+		if err != nil {
+			t.Fatalf("WithMaxMessageBytes(-1) unexpected error: %v", err)
+		}
+		defer func() { _ = c.Close() }()
+
+		conn1, err := dialer.WaitDialed(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if conn1.Cfg.MaxMessageBytes != -1 {
+			t.Fatalf("expected MaxMessageBytes=-1 propagated to dialer, got %d", conn1.Cfg.MaxMessageBytes)
+		}
+
+		for _, bad := range []int64{0, -2} {
+			if _, badErr := NewClient("https://example.convex.cloud", WithMaxMessageBytes(bad)); !errors.Is(badErr, ErrInvalidConfig) {
+				t.Fatalf("WithMaxMessageBytes(%d) err=%v, want ErrInvalidConfig", bad, badErr)
+			}
+		}
+	})
+}
+
+func TestSyncDedupedQueryAcrossReconnectAndAuthRetryingR1(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		dialer := testutil.NewMockDialer(nil)
+		c, err := NewClient(
+			"https://example.convex.cloud",
+			synctestClientOpts(dialer, WithBackoff(50*time.Millisecond, 500*time.Millisecond))...,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close() }()
+
+		conn1, err := dialer.WaitDialed(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub1, err := c.Subscribe(ctx, "items:dup", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = sub1.Close() }()
+		synctest.Wait()
+
+		conn1.SendServerMessage(protocol.TransitionMessage{
+			StartVersion: protocol.StateVersion{},
+			EndVersion:   protocol.StateVersion{QuerySet: 1, TS: 1},
+			Modifications: []protocol.StateModification{
+				{Kind: protocol.StateModQueryUpdated, QueryID: 0, Value: protocol.Int64(123)},
+			},
+		})
+		res1, err := sub1.Next(ctx)
+		if err != nil || !res1.Value().Equal(Int64(123)) {
+			t.Fatalf("sub1 initial=%v err=%v", res1, err)
+		}
+
+		// Disconnect conn1 -> Query("items:dup") joins during PhaseBackoff!
+		conn1.FailRead(errors.New("drop"))
+		synctest.Wait()
+
+		qResCh := make(chan Value, 1)
+		qErrCh := make(chan error, 1)
+		go func() {
+			v, qErr := c.Query(ctx, "items:dup", nil)
+			qResCh <- v
+			qErrCh <- qErr
+		}()
+		synctest.Wait()
+
+		// Reconnect conn2 -> server delivers SAME value 123 on MQS{0->1}; deduped Query MUST receive it!
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+		conn2, err := dialer.WaitDialed(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn2.SendServerMessage(protocol.TransitionMessage{
+			StartVersion: protocol.StateVersion{},
+			EndVersion:   protocol.StateVersion{QuerySet: 1, TS: 2},
+			Modifications: []protocol.StateModification{
+				{Kind: protocol.StateModQueryUpdated, QueryID: 0, Value: protocol.Int64(123)},
+			},
+		})
+		synctest.Wait()
+
+		if qErr := <-qErrCh; qErr != nil {
+			t.Fatalf("R1 deduped Query during reconnect failed: %v", qErr)
+		}
+		if v := <-qResCh; !v.Equal(Int64(123)) {
+			t.Fatalf("R1 deduped Query=%v, want 123", v)
+		}
+	})
+}
+
+func TestSyncHandshakeAuthFailureKeepsMutationFencedAndBackoffIndependentR5R6(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		tokA, _ := UserToken("jwt-A")
+		var failHandshake atomic.Bool
+
+		dialer := testutil.NewMockDialer(nil)
+		c, err := NewClient(
+			"https://example.convex.cloud",
+			synctestClientOpts(
+				dialer,
+				WithBackoff(100*time.Millisecond, 1*time.Second),
+				WithAuthFetcher(func(_ context.Context, _ bool) (AuthToken, error) {
+					if failHandshake.Load() {
+						return AuthToken{}, errors.New("temporary oidc outage")
+					}
+					return tokA, nil
+				}),
+			)...,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close() }()
+
+		conn1, err := dialer.WaitDialed(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn1.WaitSentAtLeast(ctx, 2); err != nil {
+			t.Fatal(err)
+		}
+		conn1.SendServerMessage(protocol.TransitionMessage{
+			StartVersion: protocol.StateVersion{},
+			EndVersion:   protocol.StateVersion{QuerySet: 1, Identity: 1, TS: 1},
+		})
+		synctest.Wait()
+
+		// Launch mutA on conn1 and ensure it hits the wire (EverAttempted=true).
+		mutResCh := make(chan Value, 1)
+		mutErrCh := make(chan error, 1)
+		go func() {
+			v, mErr := c.Mutation(ctx, "m:retryable", nil)
+			mutResCh <- v
+			mutErrCh <- mErr
+		}()
+		if _, err := conn1.WaitSentAtLeast(ctx, 3); err != nil {
+			t.Fatal(err)
+		}
+		mutReqID := conn1.SentMessages()[2].(protocol.MutationMessage).RequestID
+
+		// Drop conn1 while fetcher fails on reconnect conn2 handshake -> R6: mutA waits behind fence, NOT aborted!
+		failHandshake.Store(true)
+		conn1.FailRead(errors.New("drop"))
+		synctest.Wait()
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+
+		conn2, err := dialer.WaitDialed(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn2.WaitSentAtLeast(ctx, 1); err != nil {
+			t.Fatal(err)
+		}
+		// Ensure mutA stays fenced behind MQS{0->1} (zero MutationMessages sent anonymously!).
+		for _, m := range conn2.SentMessages() {
+			if _, isMut := m.(protocol.MutationMessage); isMut {
+				t.Fatal("R6 violation: replayed Mutation leaked anonymously past handshake AuthRetrying fence")
+			}
+		}
+
+		// Auth recovery on retry -> Authenticate(tokA) + replayed mutA(SAME RequestID) sent and succeeds!
+		failHandshake.Store(false)
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		sent2, err := conn2.WaitSentAtLeast(ctx, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rm, ok := sent2[2].(protocol.MutationMessage)
+		if !ok || rm.RequestID != mutReqID {
+			t.Fatalf("expected replayed Mutation reqID=%d, got %#v", mutReqID, sent2)
+		}
+		ts := protocol.Timestamp(10)
+		conn2.SendServerMessage(protocol.MutationResponseMessage{
+			RequestID: mutReqID,
+			Success:   true,
+			Value:     protocol.Int64(88),
+			TS:        &ts,
+		})
+		conn2.SendServerMessage(protocol.TransitionMessage{
+			StartVersion: protocol.StateVersion{},
+			EndVersion:   protocol.StateVersion{QuerySet: 1, Identity: 1, TS: 10},
+		})
+		synctest.Wait()
+
+		if mErr := <-mutErrCh; mErr != nil {
+			t.Fatalf("mutA failed after recovery: %v", mErr)
+		}
+		if v := <-mutResCh; !v.Equal(Int64(88)) {
+			t.Fatalf("mutA=%v, want 88", v)
 		}
 	})
 }

@@ -3,6 +3,7 @@ package sync_test
 import (
 	"fmt"
 	"math"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -427,9 +428,8 @@ func TestReplayBarrierBlocksMutationUntilQuerySetReaches1H4(t *testing.T) {
 	}
 }
 
-func TestRequestIDRotationAtThresholdN7(t *testing.T) {
-	// Exercise sessionId rotation indirectly via maxRequestID guard and verify clean reset.
-	_ = math.MaxUint32
+func TestStaticAuthErrorStormLimitH6(t *testing.T) {
+	// Exercise static auth error limit = 3 failing pending requests cleanly without resetting backoff (H6).
 	s := newTestSession(t, csync.SourceStatic, protocol.NoToken())
 	s.Step(csync.EvDialConnected{ConnID: 1})
 	drainReady(s)
@@ -465,6 +465,322 @@ func TestRequestIDRotationAtThresholdN7(t *testing.T) {
 		}
 		s.Step(csync.EvReadExited{ConnID: uint64(attempt), Reason: "auth"})
 		s.Step(csync.EvWriteExited{ConnID: uint64(attempt), Reason: "auth"})
+	}
+}
+
+func TestRequestIDRotationAtThresholdN7(t *testing.T) {
+	// Subcase A (R3): Idle connection triggers immediate SessionRequestIdRotation when reaching threshold.
+	var sessSeq atomic.Int32
+	s := csync.NewSession(csync.Config{
+		SessionID:            "sess-1",
+		NewSessionID:         func() string { return fmt.Sprintf("sess-%d", sessSeq.Add(1)+1) },
+		AuthSource:           csync.SourceStatic,
+		InitialToken:         protocol.NoToken(),
+		InitialNextRequestID: csync.MaxRequestIDBeforeRotation - 1,
+		Backoff:              backoff.New(50*time.Millisecond, 500*time.Millisecond, func() float64 { return 0.5 }),
+	})
+	_ = math.MaxUint32
+	s.Step(csync.EvStart{})
+	s.Step(csync.EvDialConnected{ConnID: 1})
+	drainReady(s) // MQS 0->1
+	s.Step(csync.EvServerMessage{ConnID: 1, Message: mkTransition(0, 0, 0, 1, 0, 1)})
+
+	// Consume the last pre-threshold ID (Max-1) and complete it immediately with ActionResponse.
+	eff1 := s.Step(csync.EvRequest{Type: csync.RequestAction, UdfPath: mustPath(t, "a:last"), Args: protocol.Object(nil)})
+	_ = eff1
+	frames1 := drainReady(s)
+	lastID := frames1[0].Message.(protocol.ActionMessage).RequestID
+	if lastID != csync.MaxRequestIDBeforeRotation-1 {
+		t.Fatalf("expected requestID=%d, got %d", csync.MaxRequestIDBeforeRotation-1, lastID)
+	}
+	s.Step(csync.EvServerMessage{ConnID: 1, Message: protocol.ActionResponseMessage{RequestID: lastID, Success: true, Value: protocol.Null()}})
+
+	// Now connection is idle; next EvRequest enters rotatingSession and MUST immediately drain/rotate (R3)!
+	s.Step(csync.EvRequest{Type: csync.RequestMutation, UdfPath: mustPath(t, "m:after"), Args: protocol.Object(nil)})
+	if s.Phase() != csync.PhaseDraining {
+		t.Fatalf("expected idle connection to enter PhaseDraining for N7 rotation, got %v", s.Phase())
+	}
+	if s.SessionID() != "sess-2" {
+		t.Fatalf("expected rotated sessionId sess-2, got %s", s.SessionID())
+	}
+	s.Step(csync.EvReadExited{ConnID: 1, Reason: "SessionRequestIdRotation"})
+	s.Step(csync.EvWriteExited{ConnID: 1, Reason: "SessionRequestIdRotation"})
+	s.Step(csync.EvBackoffFired{})
+	s.Step(csync.EvDialConnected{ConnID: 2})
+	rotFrames := drainReady(s)
+	if len(rotFrames) != 2 {
+		t.Fatalf("expected MQS + rotated Mutation, got %d", len(rotFrames))
+	}
+	rotMut, ok := rotFrames[1].Message.(protocol.MutationMessage)
+	if !ok || rotMut.RequestID != 0 {
+		t.Fatalf("expected rotated Mutation with RequestID=0, got %#v", rotFrames[1].Message)
+	}
+
+	// Subcase B (R4): StatusCompleted Mutation awaiting Transition blocks rotation and NEVER replays under new sessionId!
+	var sessSeqB atomic.Int32
+	sB := csync.NewSession(csync.Config{
+		SessionID:            "sessB-1",
+		NewSessionID:         func() string { return fmt.Sprintf("sessB-%d", sessSeqB.Add(1)+1) },
+		AuthSource:           csync.SourceStatic,
+		InitialToken:         protocol.NoToken(),
+		InitialNextRequestID: csync.MaxRequestIDBeforeRotation - 1,
+		Backoff:              backoff.New(50*time.Millisecond, 500*time.Millisecond, func() float64 { return 0.5 }),
+	})
+	sB.Step(csync.EvStart{})
+	sB.Step(csync.EvDialConnected{ConnID: 1})
+	drainReady(sB)
+	sB.Step(csync.EvServerMessage{ConnID: 1, Message: mkTransition(0, 0, 0, 1, 0, 1)})
+
+	wMutA := sB.Step(csync.EvRequest{Type: csync.RequestMutation, UdfPath: mustPath(t, "m:committed"), Args: protocol.Object(nil)})[0].(csync.EffRequestCreated).WaiterID
+	mutAReqID := drainReady(sB)[0].Message.(protocol.MutationMessage).RequestID
+	// MutationResponse arrives with TS=50 ahead of Transition (StatusCompleted, awaiting Transition).
+	tsA := protocol.Timestamp(50)
+	sB.Step(csync.EvServerMessage{
+		ConnID:  1,
+		Message: protocol.MutationResponseMessage{RequestID: mutAReqID, Success: true, Value: protocol.Int64(77), TS: &tsA},
+	})
+
+	// Second request hits rotation threshold while mutA is Completed-awaiting-Transition.
+	sB.Step(csync.EvRequest{Type: csync.RequestMutation, UdfPath: mustPath(t, "m:queued"), Args: protocol.Object(nil)})
+	if sB.Phase() != csync.PhaseConnected || sB.SessionID() != "sessB-1" {
+		t.Fatalf("R4 violation: rotated early while StatusCompleted mutation awaits Transition (phase=%v, sess=%s)", sB.Phase(), sB.SessionID())
+	}
+
+	// Simulate unrelated disconnect before Transition arrives -> must NOT rotate or clear mutA!
+	sB.Step(csync.EvReadExited{ConnID: 1, Reason: "drop"})
+	sB.Step(csync.EvWriteExited{ConnID: 1, Reason: "drop"})
+	if sB.SessionID() != "sessB-1" {
+		t.Fatalf("R4 violation: sessionId rotated on disconnect while StatusCompleted mutation awaited Transition")
+	}
+	sB.Step(csync.EvBackoffFired{})
+	sB.Step(csync.EvDialConnected{ConnID: 2})
+	replay1 := drainReady(sB) // MQS + mutA(same ID!)
+	var replayedMutA bool
+	for _, fr := range replay1 {
+		if mm, isMut := fr.Message.(protocol.MutationMessage); isMut && mm.RequestID == mutAReqID {
+			replayedMutA = true
+		}
+	}
+	if !replayedMutA {
+		t.Fatalf("expected mutA to replay under SAME session sessB-1 and same RequestID=%d", mutAReqID)
+	}
+
+	// Now Transition arrives clearing mutA at TS=50 -> mutA completes AND triggers session rotation immediately!
+	sB.Step(csync.EvServerMessage{
+		ConnID:  2,
+		Message: protocol.MutationResponseMessage{RequestID: mutAReqID, Success: true, Value: protocol.Int64(77), TS: &tsA},
+	})
+	effTr := sB.Step(csync.EvServerMessage{ConnID: 2, Message: mkTransition(0, 0, 0, 1, 0, 50)})
+	var mutACompleted bool
+	for _, e := range effTr {
+		if n, ok := e.(csync.EffNotifyRequest); ok && n.WaiterID == wMutA && n.Outcome.Kind == csync.FailNone {
+			mutACompleted = true
+		}
+	}
+	if !mutACompleted {
+		t.Fatal("expected mutA completion at TS=50")
+	}
+	if sB.Phase() != csync.PhaseDraining || sB.SessionID() != "sessB-2" {
+		t.Fatalf("expected rotation after mutA finished, got phase=%v sess=%s", sB.Phase(), sB.SessionID())
+	}
+
+	// Reconnect on sessB-2 -> ONLY m:queued(RequestID=0) runs; mutA MUST NOT execute again!
+	sB.Step(csync.EvReadExited{ConnID: 2, Reason: "SessionRequestIdRotation"})
+	sB.Step(csync.EvWriteExited{ConnID: 2, Reason: "SessionRequestIdRotation"})
+	sB.Step(csync.EvBackoffFired{})
+	sB.Step(csync.EvDialConnected{ConnID: 3})
+	replay2 := drainReady(sB)
+	if len(replay2) != 2 {
+		t.Fatalf("expected MQS + only queued mutB, got %d frames", len(replay2))
+	}
+	if mm, ok := replay2[1].Message.(protocol.MutationMessage); !ok || mm.UdfPath.Canonical() != "m.js:queued" || mm.RequestID != 0 {
+		t.Fatalf("unexpected rotated replay frame: %#v", replay2[1].Message)
+	}
+}
+
+func TestDedupedSubscriberInitialDeliveryR1(t *testing.T) {
+	// Part A: deduped Subscribe during PhaseBackoff receives unchanged Transition value V.
+	s := newTestSession(t, csync.SourceStatic, protocol.NoToken())
+	s.Step(csync.EvDialConnected{ConnID: 1})
+	drainReady(s)
+	sub1 := s.Step(csync.EvSubscribe{UdfPath: mustPath(t, "q:x"), Args: protocol.Object(nil)})[0].(csync.EffSubscribeCreated).SubscriberID
+	drainReady(s)
+	v7 := protocol.Int64(7)
+	s.Step(csync.EvServerMessage{
+		ConnID:  1,
+		Message: mkTransition(0, 0, 0, 2, 0, 10, protocol.StateModification{Kind: protocol.StateModQueryUpdated, QueryID: 0, Value: v7}),
+	})
+
+	// Drop connection and join deduped sub2 while disconnected.
+	s.Step(csync.EvReadExited{ConnID: 1, Reason: "drop"})
+	s.Step(csync.EvWriteExited{ConnID: 1, Reason: "drop"})
+	effSub2 := s.Step(csync.EvSubscribe{UdfPath: mustPath(t, "q:x"), Args: protocol.Object(nil)})
+	sc2 := effSub2[0].(csync.EffSubscribeCreated)
+	if sc2.Cached != nil {
+		t.Fatalf("expected nil cache while disconnected, got %+v", sc2.Cached)
+	}
+	sub2 := sc2.SubscriberID
+
+	s.Step(csync.EvBackoffFired{})
+	s.Step(csync.EvDialConnected{ConnID: 2})
+	drainReady(s)
+	effTr := s.Step(csync.EvServerMessage{
+		ConnID:  2,
+		Message: mkTransition(0, 0, 0, 1, 0, 20, protocol.StateModification{Kind: protocol.StateModQueryUpdated, QueryID: 0, Value: v7}),
+	})
+	var gotSub2, gotSub1Dup bool
+	for _, e := range effTr {
+		if n, ok := e.(csync.EffNotifySubscriber); ok {
+			if n.SubscriberID == sub2 && n.Outcome.Value.Equal(v7) {
+				gotSub2 = true
+			}
+			if n.SubscriberID == sub1 {
+				gotSub1Dup = true
+			}
+		}
+	}
+	if !gotSub2 {
+		t.Fatal("R1: deduped sub2 never received initial value after unchanged Transition")
+	}
+	if gotSub1Dup {
+		t.Fatal("sub1 received redundant notification on unchanged value")
+	}
+
+	// Part B: resolveAuthFence(None) under NoToken flushes pendingInitial without wire Authenticate.
+	s.Step(csync.EvSetAuthFetcher{}) // AuthResolving while already activeToken=NoToken -> barrier stays satisfied
+	effSub3 := s.Step(csync.EvSubscribe{UdfPath: mustPath(t, "q:x"), Args: protocol.Object(nil)})
+	sub3 := effSub3[0].(csync.EffSubscribeCreated).SubscriberID
+	effClear := s.Step(csync.EvSetAuthStatic{Token: protocol.NoToken()})
+	var gotSub3OnResolve bool
+	for _, e := range effClear {
+		if n, ok := e.(csync.EffNotifySubscriber); ok && n.SubscriberID == sub3 && n.Outcome.Value.Equal(v7) {
+			gotSub3OnResolve = true
+		}
+	}
+	if !gotSub3OnResolve {
+		t.Fatal("R1: resolveAuthFence(NoToken) failed to deliver pendingInitial to sub3")
+	}
+
+	// Part C: AuthRetrying allows cache hits for deduped public queries.
+	s2 := newTestSession(t, csync.SourceFetcher, protocol.NoToken())
+	s2.Step(csync.EvDialConnected{ConnID: 1})
+	s2.Step(csync.EvAuthFetched{ConnID: 1, AuthGen: 1, Success: false, ErrType: "err"})
+	drainReady(s2)
+	s2.Step(csync.EvSubscribe{UdfPath: mustPath(t, "pub:list"), Args: protocol.Object(nil)})
+	drainReady(s2)
+	v11 := protocol.Int64(11)
+	s2.Step(csync.EvServerMessage{
+		ConnID:  1,
+		Message: mkTransition(0, 0, 0, 2, 0, 5, protocol.StateModification{Kind: protocol.StateModQueryUpdated, QueryID: 0, Value: v11}),
+	})
+	effDedupRetry := s2.Step(csync.EvSubscribe{UdfPath: mustPath(t, "pub:list"), Args: protocol.Object(nil)})
+	if sc := effDedupRetry[0].(csync.EffSubscribeCreated); sc.Cached == nil || !sc.Cached.Value.Equal(v11) {
+		t.Fatalf("R1: expected cached value 11 in AuthRetrying, got %+v", sc.Cached)
+	}
+}
+
+func TestAuthRetryIndependentBackoffR5(t *testing.T) {
+	b := backoff.New(50*time.Millisecond, 500*time.Millisecond, func() float64 { return 0.5 })
+	s := csync.NewSession(csync.Config{
+		SessionID:          "sess-r5",
+		NewSessionID:       func() string { return "sess-r5-next" },
+		AuthSource:         csync.SourceStatic,
+		InitialToken:       protocol.NoToken(),
+		AuthRetryBudget:    10,
+		DialTimeout:        5 * time.Second,
+		AuthFetchTimeout:   5 * time.Second,
+		InactivityTimeout:  30 * time.Second,
+		BackoffResetWindow: 100 * time.Millisecond,
+		Backoff:            b,
+	})
+	s.Step(csync.EvStart{})
+	s.Step(csync.EvDialFailed{ConnID: 1, Reason: "down"})
+	effBackoff := s.Step(csync.EvBackoffFired{})
+	_ = effBackoff
+	s.Step(csync.EvDialConnected{ConnID: 2})
+	drainReady(s)
+
+	// Switch to failing fetcher -> AuthResolving -> AuthRetrying; Transition MUST NOT arm/trigger BackoffReset!
+	s.Step(csync.EvSetAuthFetcher{})
+	var delays []time.Duration
+	for i := uint64(1); i <= 4; i++ {
+		effFail := s.Step(csync.EvAuthFetched{ConnID: 2, AuthGen: i, Success: false, ErrType: "outage"})
+		for _, e := range effFail {
+			if tm, ok := e.(csync.EffArmTimer); ok && tm.Kind == csync.TimerAuthRetry {
+				delays = append(delays, tm.Delay)
+			}
+		}
+		// Simulate Transition arriving during AuthRetrying and firing BackoffResetFired -> MUST NOT reset anything.
+		if i == 1 {
+			effTr := s.Step(csync.EvServerMessage{ConnID: 2, Message: mkTransition(0, 0, 0, 1, 1, 10)})
+			for _, e := range effTr {
+				if tm, ok := e.(csync.EffArmTimer); ok && tm.Kind == csync.TimerBackoffReset {
+					t.Fatal("R5: BackoffReset timer must NOT be armed while in AuthRetrying")
+				}
+			}
+			s.Step(csync.EvBackoffResetFired{ConnID: 2})
+		}
+		s.Step(csync.EvAuthRetryFired{ConnID: 2, AuthGen: i})
+	}
+	want := []time.Duration{25 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond}
+	for i := range want {
+		if delays[i] != want[i] {
+			t.Fatalf("R5 authBackoff delay[%d]=%v, want %v (full=%v)", i, delays[i], want[i], delays)
+		}
+	}
+
+	// Verify transport Backoff did NOT inflate to 400ms! Next dial failure delay should be 50ms (2nd transport failure).
+	s.Step(csync.EvReadExited{ConnID: 2, Reason: "drop"})
+	effDrain := s.Step(csync.EvWriteExited{ConnID: 2, Reason: "drop"})
+	var dialDelay time.Duration
+	for _, e := range effDrain {
+		if tm, ok := e.(csync.EffArmTimer); ok && tm.Kind == csync.TimerBackoff {
+			dialDelay = tm.Delay
+		}
+	}
+	if dialDelay != 50*time.Millisecond {
+		t.Fatalf("R5: transport backoff polluted by auth failures: got %v, want 50ms", dialDelay)
+	}
+}
+
+func TestHandshakeFailurePreservesInFlightMutationBehindFenceR6(t *testing.T) {
+	tokA := mustUserTok(t, "jwt-A")
+	s := newTestSession(t, csync.SourceFetcher, protocol.NoToken())
+	s.Step(csync.EvDialConnected{ConnID: 1})
+	s.Step(csync.EvAuthFetched{ConnID: 1, AuthGen: 1, Success: true, Token: tokA})
+	drainReady(s)
+
+	wID := s.Step(csync.EvRequest{Type: csync.RequestMutation, UdfPath: mustPath(t, "m:inFlight"), Args: protocol.Object(nil)})[0].(csync.EffRequestCreated).WaiterID
+	mutReqID := drainReady(s)[0].Message.(protocol.MutationMessage).RequestID // EverAttempted=true
+
+	// Disconnect conn1, reconnect conn2, fail handshake fetch -> MQS{0->1} flushes BEFORE fence, mutA waits behind fence!
+	s.Step(csync.EvReadExited{ConnID: 1, Reason: "drop"})
+	s.Step(csync.EvWriteExited{ConnID: 1, Reason: "drop"})
+	s.Step(csync.EvBackoffFired{})
+	s.Step(csync.EvDialConnected{ConnID: 2})
+	effFail := s.Step(csync.EvAuthFetched{ConnID: 2, AuthGen: 2, Success: false, ErrType: "temp"})
+	for _, e := range effFail {
+		if n, ok := e.(csync.EffNotifyRequest); ok && n.WaiterID == wID {
+			t.Fatalf("R6: handshake fetch failure prematurely aborted in-flight Mutation with %v", n.Outcome.Kind)
+		}
+	}
+	preFence := drainReady(s)
+	if len(preFence) != 1 || preFence[0].Kind != csync.FrameModifyQuerySet {
+		t.Fatalf("R6: expected only MQS{0->1} before fence, got %+v", preFence)
+	}
+	if _, fenced := s.NextReady(); fenced {
+		t.Fatal("R6: replayed Mutation leaked anonymously past handshake AuthRetrying fence")
+	}
+
+	// Auth retry succeeds with tokA -> Authenticate(tokA) + mutA (SAME RequestID) execute cleanly!
+	s.Step(csync.EvAuthRetryFired{ConnID: 2, AuthGen: 2})
+	s.Step(csync.EvAuthFetched{ConnID: 2, AuthGen: 3, Success: true, Token: tokA})
+	recovered := drainReady(s)
+	if len(recovered) != 2 {
+		t.Fatalf("expected Authenticate + replayed Mutation after recovery, got %d", len(recovered))
+	}
+	if rm, ok := recovered[1].Message.(protocol.MutationMessage); !ok || rm.RequestID != mutReqID {
+		t.Fatalf("expected same RequestID=%d after recovery, got %#v", mutReqID, recovered[1].Message)
 	}
 }
 

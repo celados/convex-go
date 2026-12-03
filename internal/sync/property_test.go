@@ -268,12 +268,8 @@ func runPropertyTrace(t *testing.T, seed uint64, steps int) {
 				if rng.IntN(3) == 0 {
 					processEffects(s.Step(csync.EvAuthFetched{ConnID: s.ConnID(), AuthGen: latestAuthGen, Success: false, ErrType: "err"}))
 				} else {
-					tok := tokA
-					if rng.IntN(2) == 1 {
-						tok = tokB
-					}
-					epochBoundToken[s.AuthEpoch()] = tok.Clone()
-					processEffects(s.Step(csync.EvAuthFetched{ConnID: s.ConnID(), AuthGen: latestAuthGen, Success: true, Token: tok}))
+					epochBoundToken[s.AuthEpoch()] = tokA.Clone()
+					processEffects(s.Step(csync.EvAuthFetched{ConnID: s.ConnID(), AuthGen: latestAuthGen, Success: true, Token: tokA}))
 				}
 			} else if s.Phase() == csync.PhaseConnected && s.AuthResolution() == csync.AuthRetrying {
 				processEffects(s.Step(csync.EvAuthRetryFired{ConnID: s.ConnID(), AuthGen: latestAuthGen}))
@@ -285,7 +281,7 @@ func runPropertyTrace(t *testing.T, seed uint64, steps int) {
 				}
 			}
 		case 8: // SetAuthStatic or SetAuthFetcher
-			switch rng.IntN(3) {
+			switch rng.IntN(4) {
 			case 0:
 				processEffects(s.Step(csync.EvSetAuthStatic{Token: protocol.NoToken()}))
 				epochBoundToken[s.AuthEpoch()] = protocol.NoToken()
@@ -293,6 +289,9 @@ func runPropertyTrace(t *testing.T, seed uint64, steps int) {
 				processEffects(s.Step(csync.EvSetAuthStatic{Token: adminTok}))
 				epochBoundToken[s.AuthEpoch()] = adminTok.Clone()
 			case 2:
+				processEffects(s.Step(csync.EvSetAuthStatic{Token: tokB}))
+				epochBoundToken[s.AuthEpoch()] = tokB.Clone()
+			case 3:
 				processEffects(s.Step(csync.EvSetAuthFetcher{}))
 			}
 		case 9, 10: // Server Transition (including identity-only transitions)
