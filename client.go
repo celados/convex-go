@@ -90,12 +90,19 @@ type evGetConnStateCmd struct {
 	replyCh chan csync.ConnectionEvent
 }
 
+type requestCreateResult struct {
+	waiterID uint64
+	err      error
+}
+
 type evRequestCmd struct {
-	reqType   csync.RequestType
-	udfPath   protocol.UdfPath
-	args      protocol.Value
-	createdCh chan uint64
-	replyCh   chan csync.RequestOutcome
+	ctx        context.Context
+	onlineOnly bool
+	reqType    csync.RequestType
+	udfPath    protocol.UdfPath
+	args       protocol.Value
+	createdCh  chan requestCreateResult
+	replyCh    chan csync.RequestOutcome
 }
 
 type evSetAuthStaticCmd struct {
@@ -316,13 +323,32 @@ func (c *Client) WatchAll(ctx context.Context) (*WatchAllSubscription, error) {
 
 // Mutation executes a Convex mutation, waiting until its writes are visible on a reactive Transition.
 func (c *Client) Mutation(ctx context.Context, name string, args Args) (Value, error) {
-	v, _, err := c.executeRequest(ctx, csync.RequestMutation, name, args)
+	v, _, err := c.executeRequest(ctx, csync.RequestMutation, name, args, false)
 	return v, err
 }
 
 // MutationWithTS executes a Convex mutation and returns both its return value and commit timestamp.
 func (c *Client) MutationWithTS(ctx context.Context, name string, args Args) (MutationResult, error) {
-	v, ts, err := c.executeRequest(ctx, csync.RequestMutation, name, args)
+	v, ts, err := c.executeRequest(ctx, csync.RequestMutation, name, args, false)
+	if err != nil {
+		return MutationResult{}, err
+	}
+	return MutationResult{Value: v, TS: ts}, nil
+}
+
+// MutationOnline executes a Convex mutation only if the Client is currently connected and
+// authenticated inside the session loop. Outcomes are:
+//   - MutationResult{Value, TS}, nil when the mutation commits (including if MutationResponse
+//     succeeded before a disconnect/Close while reactive subscriptions catch up to TS on reconnect).
+//   - Function/application or auth-change errors (*FunctionError, *ConvexError, *AuthChangedError).
+//   - ErrUnavailable when rejected at admission or disconnected before transport handoff (never sent).
+//   - ErrUnknown when disconnected or Client.Close runs after transport handoff without a
+//     MutationResponse, or when ctx cancels after admission (may still commit via reconnect replay
+//     with the same SessionID and RequestID unless authEpoch changes).
+//   - ErrClientClosed when closed before admission or before transport handoff.
+//   - ctx.Err() if ctx was already canceled before admission.
+func (c *Client) MutationOnline(ctx context.Context, name string, args Args) (MutationResult, error) {
+	v, ts, err := c.executeRequest(ctx, csync.RequestMutation, name, args, true)
 	if err != nil {
 		return MutationResult{}, err
 	}
@@ -331,11 +357,11 @@ func (c *Client) MutationWithTS(ctx context.Context, name string, args Args) (Mu
 
 // Action executes a Convex action at most once.
 func (c *Client) Action(ctx context.Context, name string, args Args) (Value, error) {
-	v, _, err := c.executeRequest(ctx, csync.RequestAction, name, args)
+	v, _, err := c.executeRequest(ctx, csync.RequestAction, name, args, false)
 	return v, err
 }
 
-func (c *Client) executeRequest(ctx context.Context, reqType csync.RequestType, name string, args Args) (Value, uint64, error) {
+func (c *Client) executeRequest(ctx context.Context, reqType csync.RequestType, name string, args Args, onlineOnly bool) (Value, uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return Value{}, 0, err
 	}
@@ -349,39 +375,69 @@ func (c *Client) executeRequest(ctx context.Context, reqType csync.RequestType, 
 	}
 
 	cmd := evRequestCmd{
-		reqType:   reqType,
-		udfPath:   udfPath,
-		args:      protoArgs,
-		createdCh: make(chan uint64, 1),
-		replyCh:   make(chan csync.RequestOutcome, 1),
+		ctx:        ctx,
+		onlineOnly: onlineOnly,
+		reqType:    reqType,
+		udfPath:    udfPath,
+		args:       protoArgs,
+		createdCh:  make(chan requestCreateResult, 1),
+		replyCh:    make(chan csync.RequestOutcome, 1),
 	}
 	if !c.sendEvent(cmd) {
 		return Value{}, 0, ErrClientClosed
 	}
 
-	var waiterID uint64
+	var res requestCreateResult
 	select {
-	case waiterID = <-cmd.createdCh:
+	case res = <-cmd.createdCh:
 	case <-c.loopDone:
-		return Value{}, 0, ErrClientClosed
+		select {
+		case res = <-cmd.createdCh:
+		default:
+			return Value{}, 0, ErrClientClosed
+		}
 	}
+	if res.err != nil {
+		return Value{}, 0, res.err
+	}
+	waiterID := res.waiterID
 
-	if err := ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil && !onlineOnly {
 		c.sendEvent(csync.EvCancelWaiter{WaiterID: waiterID})
 		return Value{}, 0, err
 	}
 
-	select {
-	case out := <-cmd.replyCh:
+	outcomeValue := func(out csync.RequestOutcome) (Value, uint64, error) {
 		v, reqErr := requestOutcomeToValue(out)
 		if reqErr != nil {
 			return Value{}, 0, reqErr
 		}
 		return v, uint64(out.TS), nil
+	}
+
+	select {
+	case out := <-cmd.replyCh:
+		return outcomeValue(out)
 	case <-ctx.Done():
+		select {
+		case out := <-cmd.replyCh:
+			return outcomeValue(out)
+		default:
+		}
 		c.sendEvent(csync.EvCancelWaiter{WaiterID: waiterID})
+		if onlineOnly {
+			return Value{}, 0, ErrUnknown
+		}
 		return Value{}, 0, ctx.Err()
 	case <-c.loopDone:
+		select {
+		case out := <-cmd.replyCh:
+			return outcomeValue(out)
+		default:
+		}
+		if onlineOnly {
+			return Value{}, 0, ErrUnknown
+		}
 		return Value{}, 0, ErrClientClosed
 	}
 }
@@ -732,15 +788,30 @@ func (c *Client) handleLoopEvent(ev any) bool {
 		return false
 
 	case evRequestCmd:
+		if e.onlineOnly {
+			if !c.session.CanAdmitOnlineRequest() {
+				e.createdCh <- requestCreateResult{err: ErrUnavailable}
+				return false
+			}
+			if err := e.ctx.Err(); err != nil {
+				e.createdCh <- requestCreateResult{err: err}
+				return false
+			}
+		}
 		effects := c.session.Step(csync.EvRequest{
-			Type:    e.reqType,
-			UdfPath: e.udfPath,
-			Args:    e.args,
+			Type:       e.reqType,
+			UdfPath:    e.udfPath,
+			Args:       e.args,
+			OnlineOnly: e.onlineOnly,
 		})
 		for _, eff := range effects {
-			if rc, ok := eff.(csync.EffRequestCreated); ok {
-				c.waiters[rc.WaiterID] = e.replyCh
-				e.createdCh <- rc.WaiterID
+			switch x := eff.(type) {
+			case csync.EffRequestCreated:
+				c.waiters[x.WaiterID] = e.replyCh
+				e.createdCh <- requestCreateResult{waiterID: x.WaiterID}
+			case csync.EffRequestRejected:
+				_, err := requestOutcomeToValue(csync.RequestOutcome{Kind: x.Kind})
+				e.createdCh <- requestCreateResult{err: err}
 			}
 		}
 		return c.runEffects(effects)
@@ -1065,6 +1136,10 @@ func requestOutcomeToValue(out csync.RequestOutcome) (Value, error) {
 		return Value{}, ErrAuthFailed
 	case csync.FailClientClosed:
 		return Value{}, ErrClientClosed
+	case csync.FailUnavailable:
+		return Value{}, ErrUnavailable
+	case csync.FailUnknown:
+		return Value{}, ErrUnknown
 	default:
 		return Value{}, errors.New("convex: unknown request outcome")
 	}

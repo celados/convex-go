@@ -171,6 +171,12 @@ type mailbox[T any] struct {
   - Returns `(FunctionResult{}, err)` ONLY on `ctx.Err()`, `ErrSubscriptionClosed`, or `ErrClientClosed`.
 - **`Query(ctx, name, args)`**: Calls `Subscribe` + `defer sub.Close()`, awaits one `sub.Next(ctx)`, and returns `res.Unwrap()`.
 - **`Mutation(ctx, ...)` & `Action(ctx, ...)`**: Synchronous `UdfPath` + `Args` validation; registers `replyCh` (cap 1) in `loop`; if `ctx.Done()` fires before reply, sends `cmdCancelWaiter{requestID}` (guarded by `<-c.loopDone`) which removes the waiter and physically purges the request iff `!everAttempted` and still inside `outbox`.
+- **`MutationOnline(ctx, ...)`**: Checks `CanAdmitOnlineRequest()` (`PhaseConnected && AuthResolved && PublicAuthAuthenticated && !rotatingSession`) and `ctx.Err()` atomically inside `loop` (returning `ErrUnavailable` or `ctx.Err()` immediately without queueing). Outcomes are:
+  - `(MutationResult{Value, TS}, nil)` when the mutation commits (including if `MutationResponse` already succeeded before a disconnect/`Close`, letting subscriptions catch up to `TS` on reconnect);
+  - Function/application or auth errors (`*FunctionError`, `*ConvexError`, `*AuthChangedError`, `ErrAuthFailed`);
+  - `ErrUnavailable` on admission rejection or on disconnect / static `AuthError` exhaustion while `!everAttempted` (guaranteed never sent or replayed);
+  - `ErrUnknown` on disconnect or static `AuthError` exhaustion while `everAttempted && status != StatusCompleted` (kept in `Session` to replay with the same `SessionID` and `RequestID` unless `authEpoch` changes), on `ctx.Done()` after admission (kept in `Session` if already `everAttempted`), or on `Close()` while `everAttempted && status != StatusCompleted`;
+  - `ErrClientClosed` if `Close()` occurs before admission or while `!everAttempted`.
 - **`Client.Close()`**: Idempotent (`sync.Once`), cancels `rootCtx`, waits `<-c.loopDone`, then calls `c.internalWG.Wait()`, returning `nil`. Guarantees zero leaked internal goroutines.
 
 ## 6. Inactivity Heartbeat, Timeouts & Exponential Backoff
@@ -193,6 +199,7 @@ func (c *Client) Reconnect(ctx context.Context) error
 func (c *Client) Query(ctx context.Context, name string, args Args) (Value, error)
 func (c *Client) Mutation(ctx context.Context, name string, args Args) (Value, error)
 func (c *Client) MutationWithTS(ctx context.Context, name string, args Args) (MutationResult, error)
+func (c *Client) MutationOnline(ctx context.Context, name string, args Args) (MutationResult, error)
 func (c *Client) Action(ctx context.Context, name string, args Args) (Value, error)
 
 // Reactive subscriptions

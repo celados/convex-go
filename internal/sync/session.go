@@ -226,9 +226,10 @@ type EvSubscribe struct {
 }
 type EvUnsubscribe struct{ SubID uint64 }
 type EvRequest struct {
-	Type    RequestType
-	UdfPath protocol.UdfPath
-	Args    protocol.Value
+	Type       RequestType
+	UdfPath    protocol.UdfPath
+	Args       protocol.Value
+	OnlineOnly bool
 }
 type EvCancelWaiter struct{ WaiterID uint64 }
 
@@ -308,6 +309,9 @@ type EffSubscribeCreated struct {
 type EffRequestCreated struct {
 	WaiterID uint64
 }
+type EffRequestRejected struct {
+	Kind RequestFailureKind
+}
 type EffClosed struct{}
 
 func (EffStartDial) isEffect()           {}
@@ -323,6 +327,7 @@ func (EffEmitConnectionState) isEffect() {}
 func (EffLog) isEffect()                 {}
 func (EffSubscribeCreated) isEffect()    {}
 func (EffRequestCreated) isEffect()      {}
+func (EffRequestRejected) isEffect()     {}
 func (EffClosed) isEffect()              {}
 
 // NewSession constructs a Session reducer starting with authEpoch = 1.
@@ -399,6 +404,16 @@ func (s *Session) MaxObservedTimestamp() *protocol.Timestamp {
 
 // SessionID returns the active Convex session ID.
 func (s *Session) SessionID() string { return s.sessionID }
+
+// CanAdmitOnlineRequest reports whether an online-only mutation can be admitted immediately
+// without offline queueing, pending auth resolution, or awaiting session rotation.
+func (s *Session) CanAdmitOnlineRequest() bool {
+	return s.phase == PhaseConnected &&
+		s.authResolution == AuthResolved &&
+		s.pubAuthState == PublicAuthAuthenticated &&
+		!s.core.rotatingSession &&
+		s.core.nextRequestID < MaxRequestIDBeforeRotation
+}
 
 // ConnectionState returns current public state.
 func (s *Session) ConnectionState() ConnectionEvent {
@@ -608,7 +623,10 @@ func (s *Session) Step(ev Event) []Effect {
 		}
 
 	case EvRequest:
-		req := s.core.prepareRequest(e.Type, e.UdfPath, e.Args, s.authEpoch)
+		if e.OnlineOnly && (e.Type != RequestMutation || !s.CanAdmitOnlineRequest()) {
+			return []Effect{EffRequestRejected{Kind: FailUnavailable}}
+		}
+		req := s.core.prepareRequest(e.Type, e.UdfPath, e.Args, s.authEpoch, e.OnlineOnly)
 		s.activeWaiters[req.WaiterID] = struct{}{}
 		eff = append(eff, EffRequestCreated{WaiterID: req.WaiterID})
 		if s.phase == PhaseConnected {
@@ -676,6 +694,18 @@ func (s *Session) handleSubscribe(e EvSubscribe) []Effect {
 	return []Effect{EffSubscribeCreated{SubscriberID: subID, Cached: cached, CachedTS: cachedTS}}
 }
 
+func (s *Session) removeFromOutbox(waiterID uint64) {
+	for i, entry := range s.outbox {
+		if entry.Kind == FrameRequest && entry.WaiterID == waiterID {
+			s.outbox = append(s.outbox[:i], s.outbox[i+1:]...)
+			if s.fenceActive && i < s.fenceIdx {
+				s.fenceIdx--
+			}
+			return
+		}
+	}
+}
+
 func (s *Session) handleCancelWaiter(waiterID uint64) []Effect {
 	delete(s.activeWaiters, waiterID)
 	req, ok := s.core.requests[waiterID]
@@ -683,15 +713,7 @@ func (s *Session) handleCancelWaiter(waiterID uint64) []Effect {
 		return nil
 	}
 	// Only cancel and physically purge requests not yet handed to writePump (M1 / N2).
-	for i, entry := range s.outbox {
-		if entry.Kind == FrameRequest && entry.WaiterID == waiterID {
-			s.outbox = append(s.outbox[:i], s.outbox[i+1:]...)
-			if s.fenceActive && i < s.fenceIdx {
-				s.fenceIdx--
-			}
-			break
-		}
-	}
+	s.removeFromOutbox(waiterID)
 	s.core.removeRequest(req)
 	return s.maybeRotateSessionOnDrain()
 }
@@ -1150,9 +1172,23 @@ func (s *Session) replayAndEnterConnected(tok protocol.AuthToken, targetAuthRes 
 	return eff
 }
 
-// failStaleEpochPoint1 handles N2 Point 1 (on auth change):
-// removes and fails ONLY !EverAttempted requests with stale AuthEpoch that are either
-// behind authFence in outbox or queued while not in PhaseConnected.
+func completedOutcome(req *Request, fallbackTS protocol.Timestamp) RequestOutcome {
+	ts := fallbackTS
+	if req.TS != nil {
+		ts = *req.TS
+	}
+	return RequestOutcome{
+		Kind:   FailFunctionOrOK(*req.Outcome),
+		Result: *req.Outcome,
+		TS:     ts,
+	}
+}
+
+// failStaleEpochPoint1 handles N2/H1 Point 1 (on auth change):
+// removes stale-epoch requests behind authFence (even if EverAttempted on a prior connection,
+// because frames behind authFence have never been sent on the active connection) or queued while
+// not in PhaseConnected. Older-epoch StatusCompleted mutations remain in Core awaiting Transition
+// while their stale-epoch outbox frames are dropped.
 func (s *Session) failStaleEpochPoint1() []Effect {
 	var eff []Effect
 	switch s.phase {
@@ -1160,13 +1196,24 @@ func (s *Session) failStaleEpochPoint1() []Effect {
 		if !s.fenceActive {
 			return nil
 		}
-		// Only frames strictly behind authFence and not yet handed off are aborted on live auth change (N2).
 		kept := slices.Clone(s.outbox[:s.fenceIdx])
 		for _, entry := range s.outbox[s.fenceIdx:] {
 			if entry.Kind == FrameRequest {
-				if req, ok := s.core.requests[entry.WaiterID]; ok && !req.EverAttempted && req.AuthEpoch != s.authEpoch {
+				req, ok := s.core.requests[entry.WaiterID]
+				if !ok {
+					continue
+				}
+				if req.AuthEpoch != s.authEpoch {
+					if req.Status == StatusCompleted {
+						// Drop stale-epoch wire replay frame; Core keeps req awaiting Transition.
+						continue
+					}
+					kind := FailAuthChangedBeforeSend
+					if req.EverAttempted {
+						kind = FailAuthChanged
+					}
 					s.core.removeRequest(req)
-					eff = append(eff, s.notifyIfActive(req.WaiterID, RequestOutcome{Kind: FailAuthChangedBeforeSend})...)
+					eff = append(eff, s.notifyIfActive(req.WaiterID, RequestOutcome{Kind: kind})...)
 					continue
 				}
 			}
@@ -1236,8 +1283,17 @@ func (s *Session) handleServerMessage(msg protocol.ServerMessage) []Effect {
 		if s.authSource == SourceStatic && s.consecutiveAuthErrors >= s.cfg.StaticAuthErrorLimit {
 			for _, req := range s.core.sortedRequests() {
 				if req.Status != StatusCompleted {
+					kind := FailAuthFailed
+					if req.OnlineOnly {
+						if req.EverAttempted {
+							kind = FailUnknown
+						} else {
+							kind = FailUnavailable
+						}
+					}
+					s.removeFromOutbox(req.WaiterID)
 					s.core.removeRequest(req)
-					eff = append(eff, s.notifyIfActive(req.WaiterID, RequestOutcome{Kind: FailAuthFailed})...)
+					eff = append(eff, s.notifyIfActive(req.WaiterID, RequestOutcome{Kind: kind})...)
 				}
 			}
 		}
@@ -1262,6 +1318,7 @@ func (s *Session) handleServerMessage(msg protocol.ServerMessage) []Effect {
 			}
 			eff = append(eff, EffNotifyWatchAll{Snapshot: delta.snapshot, TS: delta.ts})
 			for _, c := range delta.completed {
+				s.removeFromOutbox(c.waiterID)
 				eff = append(eff, s.notifyIfActive(c.waiterID, c.outcome)...)
 			}
 			if s.authResolution == AuthResolved && s.cfg.Backoff.Failures() > 0 {
@@ -1283,6 +1340,7 @@ func (s *Session) handleServerMessage(msg protocol.ServerMessage) []Effect {
 			return s.enterDraining(err.Error())
 		}
 		for _, c := range completed {
+			s.removeFromOutbox(c.waiterID)
 			eff = append(eff, s.notifyIfActive(c.waiterID, c.outcome)...)
 		}
 		eff = append(eff, s.maybeRotateSessionOnDrain()...)
@@ -1300,6 +1358,7 @@ func (s *Session) handleServerMessage(msg protocol.ServerMessage) []Effect {
 			return s.enterDraining(err.Error())
 		}
 		for _, c := range completed {
+			s.removeFromOutbox(c.waiterID)
 			eff = append(eff, s.notifyIfActive(c.waiterID, c.outcome)...)
 		}
 		eff = append(eff, s.maybeRotateSessionOnDrain()...)
@@ -1338,6 +1397,26 @@ func (s *Session) enterDraining(reason string) []Effect {
 		EffCancelConn{ConnID: s.connID},
 	)
 	eff = append(eff, s.emitConnEvent(PublicConnecting, s.pubAuthState)...)
+	for _, req := range s.core.sortedRequests() {
+		if !req.OnlineOnly {
+			continue
+		}
+		if req.Status == StatusCompleted && req.Outcome != nil {
+			s.removeFromOutbox(req.WaiterID)
+			s.core.removeRequest(req)
+			eff = append(eff, s.notifyIfActive(req.WaiterID, completedOutcome(req, s.core.remoteVersion.TS))...)
+			continue
+		}
+		if req.EverAttempted {
+			// Notify the caller with FailUnknown immediately while keeping req in Core so
+			// reconnect replays it with the same SessionID and RequestID unless authEpoch changes.
+			eff = append(eff, s.notifyIfActive(req.WaiterID, RequestOutcome{Kind: FailUnknown})...)
+		} else {
+			s.removeFromOutbox(req.WaiterID)
+			s.core.removeRequest(req)
+			eff = append(eff, s.notifyIfActive(req.WaiterID, RequestOutcome{Kind: FailUnavailable})...)
+		}
+	}
 	eff = append(eff, s.maybeFinishDraining()...)
 	return eff
 }
@@ -1431,7 +1510,15 @@ func (s *Session) enterClosed() []Effect {
 		EffCancelConn{ConnID: connID},
 	)
 	for _, req := range s.core.sortedRequests() {
-		eff = append(eff, s.notifyIfActive(req.WaiterID, RequestOutcome{Kind: FailClientClosed})...)
+		var out RequestOutcome
+		if req.OnlineOnly && req.Status == StatusCompleted && req.Outcome != nil {
+			out = completedOutcome(req, s.core.remoteVersion.TS)
+		} else if req.OnlineOnly && req.EverAttempted {
+			out = RequestOutcome{Kind: FailUnknown}
+		} else {
+			out = RequestOutcome{Kind: FailClientClosed}
+		}
+		eff = append(eff, s.notifyIfActive(req.WaiterID, out)...)
 		s.core.removeRequest(req)
 	}
 	eff = append(eff, EffClosed{})
