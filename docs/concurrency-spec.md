@@ -67,11 +67,13 @@ Inside `PhaseConnected`, orthogonal substate `authResolution` is a closed 3-stat
 - **`PhaseDialing`** (`ConnectionState = StateConnecting`, `dialTimer` armed):
   - `evConnected{connID}` (matching current `connID`): stop `dialTimer`, set `readActive=true`, `writeActive=true`, initialize `lastServerResponse`, arm `inactivityTimer`:
     - If auth source is static/none: call `Core.Replay(staticToken, authEpoch)`, transition to `PhaseConnected` (`authResolution = AuthResolved`, `StateConnected`), emit `ConnectionEvent`.
-    - If auth source is dynamic `AuthFetcher`: transition to `PhaseHandshaking`, arm `authFetchTimer`, emit `EffStartAuthFetch(connID, authGen, forceRefresh: connectionCount > 0)`.
+    - If auth source is dynamic `AuthFetcher`: transition to `PhaseHandshaking`, arm `authFetchTimer`, emit `EffStartAuthFetch(connID, authGen, forceRefresh: connectionCount > 0 || forceNextAuthRefresh)`.
   - `evConnected{connID}` (stale `connID != current`, N5): emit `EffCloseStaleConn{conn, writeCh}` immediately.
   - `evDialTimeout{connID}` or `evConnFailed{connID}` (matching `connID`): stop `dialTimer`, emit `EffCancelConn(connID)` (canceling `connCtx`), compute `delay := backoff.Fail()`, arm `backoffTimer`, transition to `PhaseBackoff`.
   - `cmdSubscribe` / `cmdUnsubscribe` / `cmdMutation` / `cmdAction`: mutate `Core` domain state ONLY (zero outbox frames generated outside `PhaseConnected`, N6).
   - `cmdSetAuth` / `cmdSetAdminAuth` / `cmdSetAuthFetcher`: increment `authEpoch`, clear `latestResults`, replace desired auth source, fail incomplete requests from prior `authEpoch` (`ErrAuthChangedBeforeSend`), emit `AuthState`. Stay in `PhaseDialing`.
+  - `cmdRefreshAuth` (dynamic `AuthFetcher` only): set `forceNextAuthRefresh = true` so the initial dial (`connectionCount == 0`) forces a token refresh on connect.
+  - `cmdReconnect`: stop `dialTimer`, cancel `connID`, reset transport backoff, increment `connID`, and immediately dial a fresh connection.
   - `rootCtx.Done()`: transition to `PhaseClosed`.
 
 - **`PhaseHandshaking`** (`ConnectionState = StateConnecting`, `authFetchTimer` + `inactivityTimer` active):
@@ -82,6 +84,8 @@ Inside `PhaseConnected`, orthogonal substate `authResolution` is a closed 3-stat
   - `cmdSetAuth` / `cmdSetAdminAuth`: cancel `fetchCtx`, stop `authFetchTimer`, increment `authGen` & `authEpoch`, clear `latestResults`, replace source, call `Core.Replay(newToken, authEpoch)`, transition to `PhaseConnected` (`AuthResolved`, `StateConnected`).
   - `cmdSetAuthFetcher`: cancel old `fetchCtx`, increment `authGen` & `authEpoch`, clear `latestResults`, replace fetcher, fail prior-epoch incomplete requests (`ErrAuthChangedBeforeSend`), restart `authFetchTimer` and `EffStartAuthFetch(connID, authGen, false)`.
   - `cmdSubscribe` / `cmdUnsubscribe` / `cmdMutation` / `cmdAction`: mutate `Core` domain state ONLY (zero outbox frames, N6).
+  - `cmdRefreshAuth` (dynamic `AuthFetcher` only): increment `authGen++`, restart `authFetchTimer`, emit `EffStartAuthFetch(connID, authGen, forceRefresh: true)`.
+  - `cmdReconnect`: set `immediateReconnect = true`, reset transport backoff, enter `PhaseDraining`.
   - `evServerMessage`: `Ping` resets `lastServerResponse`; `AuthError` / `FatalError` / unexpected `Transition` enters `PhaseDraining`.
   - `evReadExited` / `evWriteExited` / `evInactivityTimeout`: enter `PhaseDraining`.
   - `rootCtx.Done()`: transition to `PhaseClosed`.
@@ -93,12 +97,16 @@ Inside `PhaseConnected`, orthogonal substate `authResolution` is a closed 3-stat
     - `MutationResponse` / `ActionResponse` / `Ping`: handled normally in `Core` (keeping A's in-flight requests running cleanly during `AuthResolving`!).
     - `AuthError` / `FatalError` / `StartVersionMismatch` / `UnexpectedTransitionChunk`: enter `PhaseDraining` (incrementing `consecutiveAuthErrors` on `AuthError`; if static auth reaches `>= 3`, fail pending requests with `ErrAuthFailed`).
   - `cmdSetAuth` / `cmdSetAdminAuth`: cancel `fetchCtx`/timers if resolving/retrying; increment `authGen` & `authEpoch`, clear `latestResults`, reset `consecutiveAuthErrors`, replace source; fail post-fence `!everAttempted` prior-epoch requests (`ErrAuthChangedBeforeSend`, physically purged from outbox + `RequestManager`, N2); if `authResolution != AuthResolved`, call `Core.ResolveAuth(newToken)` and set `AuthResolved`, else enqueue `Authenticate(newToken)` directly (elevating `syncBarrier.identity`). Stay `PhaseConnected`.
-  - `cmdSetAuthFetcher`: increment `authGen` & `authEpoch`, clear `latestResults`, reset `consecutiveAuthErrors`, replace source; fail post-fence `!everAttempted` prior-epoch requests; if `authResolution == AuthResolved`, call `Core.BeginAuthResolution(revoke: activeToken != NoToken)` (appending `Authenticate(None)` if active token was non-None, elevating `syncBarrier.identity`, and raising `authFence`); set `authResolution = AuthResolving`, arm `authFetchTimer`, emit `EffStartAuthFetch(connID, authGen, false)`. (Note: if already in `AuthResolving`/`AuthRetrying`, `authFence` is already up so no duplicate `Authenticate(None)` is emitted!) Stay `PhaseConnected` (`StateConnected`, no fake disconnect event!).
-  - `evAuthFetched` / `evAuthFetchTimeout` (matching `(connID, authGen)` in `AuthResolving` or `AuthRetrying`):
-    - On valid token: clear `latestResults` if recovering from `AuthRetrying`; call `Core.ResolveAuth(token)` (inserts `Authenticate(token)` at `authFence`, elevates `syncBarrier.identity`, lowers `authFence`), set `AuthStateAuthenticated`, reset `authRetryCount` and `authBackoff`, set `authResolution = AuthResolved`.
-    - On failure/timeout/panic: log `%T` only, keep `authEpoch` unchanged, clear `latestResults`, hoist any queued `FrameModifyQuerySet` ahead of `authFence` (`hoistFencedQueryModifications`), emit `AuthStateFailed`, increment `authRetryCount`; if `authRetryCount >= authRetryBudget` (default `3`), fail & physically remove fenced incomplete requests with `ErrAuthFailed` while keeping `authFence` raised; transition to `authResolution = AuthRetrying` and arm `authRetryTimer` with independent `authBackoff.Fail()`.
-  - `evAuthRetryFired` (in `AuthRetrying`): emit `EffStartAuthFetch(connID, authGen, true)` and arm `authFetchTimer`.
+  - `cmdSetAuthFetcher`: increment `authGen` & `authEpoch`, clear `latestResults`, reset `consecutiveAuthErrors`, replace source; fail post-fence `!everAttempted` prior-epoch requests; if `authResolution == AuthResolved`, call `Core.BeginAuthResolution(revoke: activeToken != NoToken)` (appending `Authenticate(None)` if active token was non-None, elevating `syncBarrier.identity`, and raising `authFence`); set `authResolution = AuthResolving`, arm `authFetchTimer`, emit `EffStartAuthFetch(connID, authGen, false)`. (Invariant: whenever `authResolution != AuthResolved` in `PhaseConnected`, `authFence` is always raised; thus `AuthResolving` and `AuthRetrying` already have `authFence` up and never emit duplicate `Authenticate(None)`.) Stay `PhaseConnected` (`StateConnected`, no fake disconnect event!).
+  - `cmdRefreshAuth` (dynamic `AuthFetcher` only; no-op when static/none): stop `authRetryTimer`, increment `authGen++`, arm `authFetchTimer`, emit `EffStartAuthFetch(connID, authGen, forceRefresh: true)`. If `authResolution == AuthResolved`, set internal `inBandRefreshing = true` (leaving `authResolution == AuthResolved` and no `authFence` so cache and in-flight requests remain active; note sending `Authenticate` still elevates `syncBarrier.identity` until acknowledged by `Transition`).
+  - `evAuthFetched` / `evAuthFetchTimeout` (matching `(connID, authGen)` in `PhaseConnected` when `authResolution != AuthResolved` or `inBandRefreshing`):
+    - On valid token (in-band `AuthResolved` path): if identity kind or Admin `actingAs` changed, advance `authEpoch++` and clear `latestResults`, otherwise preserve `authEpoch` and cached query results; enqueue `Authenticate(token)` when needed (elevating `syncBarrier.identity`), reset `authBackoff`, emit `ConnectionEvent`.
+    - On valid token (`AuthResolving`/`AuthRetrying` fence path): clear `latestResults` if recovering from `AuthRetrying`; call `Core.ResolveAuth(token)` (inserts `Authenticate(token)` at `authFence`, elevates `syncBarrier.identity`, lowers `authFence`), set `AuthStateAuthenticated`, reset `authRetryCount` and `authBackoff`, set `authResolution = AuthResolved`.
+    - On failure/timeout/panic/invalid token (in-band `AuthResolved` path): log `%T` only, keep `authResolution == AuthResolved` (preserving `authResolution != AuthResolved => authFence` and keeping active wire credentials untouched), set `inBandRetryPending = true`, and arm `authRetryTimer` with `authBackoff.Fail()` without incrementing `authRetryCount` or emitting `AuthStateFailed`.
+    - On failure/timeout/panic/invalid token (`AuthResolving`/`AuthRetrying` fence path): log `%T` only, keep `authEpoch` unchanged, clear `latestResults`, hoist any queued `FrameModifyQuerySet` ahead of `authFence` (`hoistFencedQueryModifications`), emit `AuthStateFailed`, increment `authRetryCount`; if `authRetryCount >= authRetryBudget` (default `3`), fail & physically remove fenced incomplete requests with `ErrAuthFailed` while keeping `authFence` raised; transition to `authResolution = AuthRetrying` and arm `authRetryTimer` with independent `authBackoff.Fail()`.
+  - `evAuthRetryFired` (in `AuthRetrying`, or in `AuthResolved` when `inBandRetryPending && ev.AuthGen == authGen`): emit `EffStartAuthFetch(connID, authGen, true)` and arm `authFetchTimer` (preserving `inBandRefreshing = true` on the in-band path).
   - `evBackoffResetFired`: if still `PhaseConnected`, `authResolution == AuthResolved`, and past `syncBarrier`, call `backoff.Reset()`.
+  - `cmdReconnect`: set `immediateReconnect = true`, reset transport backoff, enter `PhaseDraining` (sent in-flight actions fail with `ErrActionInFlight` at drain completion).
   - `evReadExited` / `evWriteExited` / `evInactivityTimeout` / `evSessionRotationNeeded`: enter `PhaseDraining`.
   - `rootCtx.Done()`: transition to `PhaseClosed`.
 
@@ -107,12 +115,17 @@ Inside `PhaseConnected`, orthogonal substate `authResolution` is a closed 3-stat
   - Discard stale `evServerMessage` / `evAuthFetched` from draining `connID`.
   - `cmdSubscribe` / `cmdUnsubscribe` / `cmdMutation` / `cmdAction` / `cmdSetAuth*`: mutate `Core` domain state / desired auth ONLY (zero outbox additions).
   - Once `!readActive && !writeActive` (via `evReadExited{connID}` and `evWriteExited{connID}`):
-    - Call `Core.OnDisconnect()` (failing sent `Action`s and stale-epoch incomplete requests immediately, resetting `remoteVersion`/`remoteQuerySet`/versions, clearing outbox, lowering `authFence`, and atomically rotating `sessionId` + resetting `nextRequestID = 0` iff `rotatingSession && zero everAttempted requests remain`).
-    - Compute `delay := backoff.Fail()`, arm `backoffTimer`, transition to `PhaseBackoff`.
+    - Call `Core.OnDisconnect()` (failing sent `Action`s with `ErrActionInFlight` and stale-epoch incomplete requests immediately, resetting `remoteVersion`/`remoteQuerySet`/versions, clearing outbox, lowering `authFence`, and atomically rotating `sessionId` + resetting `nextRequestID = 0` iff `rotatingSession && zero everAttempted requests remain`).
+    - If `immediateReconnect` is set: clear `immediateReconnect`, increment `connID++` & `connectionCount`, arm `dialTimer`, emit `EffStartDial`, transition directly to `PhaseDialing` (skipping `PhaseBackoff`).
+    - Otherwise: compute `delay := backoff.Fail()`, arm `backoffTimer`, transition to `PhaseBackoff`.
+  - `cmdReconnect`: set `immediateReconnect = true`, preserve any existing `lastCloseReason`, reset transport backoff.
+  - `cmdRefreshAuth` (dynamic `AuthFetcher` only): set `forceNextAuthRefresh = true`.
   - `rootCtx.Done()`: transition to `PhaseClosed`.
 
 - **`PhaseBackoff`** (`ConnectionState = StateConnecting`, `backoffTimer` armed):
   - `evBackoffFired`: increment `connID++`, increment `connectionCount`, arm `dialTimer`, emit `EffStartDial(connID, ...)`, transition to `PhaseDialing`.
+  - `cmdReconnect`: stop `backoffTimer`, reset transport backoff, increment `connID++` & `connectionCount`, arm `dialTimer`, emit `EffStartDial`, transition immediately to `PhaseDialing`.
+  - `cmdRefreshAuth` (dynamic `AuthFetcher` only): set `forceNextAuthRefresh = true`.
   - `cmdSubscribe` / `cmdUnsubscribe` / `cmdMutation` / `cmdAction` / `cmdSetAuth*`: mutate `Core` domain state / desired auth ONLY.
   - `rootCtx.Done()`: stop `backoffTimer`, transition to `PhaseClosed`.
 
@@ -174,10 +187,12 @@ type mailbox[T any] struct {
 // Client lifecycle
 func NewClient(deploymentURL string, opts ...Option) (*Client, error)
 func (c *Client) Close() error
+func (c *Client) Reconnect(ctx context.Context) error
 
 // Function execution
 func (c *Client) Query(ctx context.Context, name string, args Args) (Value, error)
 func (c *Client) Mutation(ctx context.Context, name string, args Args) (Value, error)
+func (c *Client) MutationWithTS(ctx context.Context, name string, args Args) (MutationResult, error)
 func (c *Client) Action(ctx context.Context, name string, args Args) (Value, error)
 
 // Reactive subscriptions
@@ -185,7 +200,10 @@ type FunctionResult struct { ... }
 func (r FunctionResult) IsOK() bool
 func (r FunctionResult) Value() Value
 func (r FunctionResult) Err() error
+func (r FunctionResult) TS() uint64
 func (r FunctionResult) Unwrap() (Value, error)
+
+type MutationResult struct { Value Value; TS uint64 }
 
 func (c *Client) Subscribe(ctx context.Context, name string, args Args) (*Subscription, error)
 func (s *Subscription) ID() SubscriberID
@@ -201,6 +219,7 @@ type QueryResults struct { ... }
 func (qr QueryResults) Get(id SubscriberID) (FunctionResult, bool)
 func (qr QueryResults) Len() int
 func (qr QueryResults) IDs() []SubscriberID
+func (qr QueryResults) TS() uint64
 
 // Connection & Auth state observation
 type ConnectionState int
@@ -232,10 +251,12 @@ func (c *Client) SetAuth(ctx context.Context, token string) error      // empty 
 func (c *Client) ClearAuth(ctx context.Context) error
 func (c *Client) SetAdminAuth(ctx context.Context, deployKey string, actingAs *UserIdentity) error
 func (c *Client) SetAuthFetcher(ctx context.Context, fetcher AuthFetcher) error // nil clears auth
+func (c *Client) RefreshAuth(ctx context.Context) error
 
 // Options
 func WithAuth(token AuthToken) Option
 func WithAuthFetcher(fetcher AuthFetcher) Option
+func WithHTTPClient(hc *http.Client) Option
 func WithClientID(clientID string) Option
 func WithLogger(logger *slog.Logger) Option
 func WithMaxMessageBytes(n int64) Option

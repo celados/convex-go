@@ -927,3 +927,444 @@ func TestModifyQuerySetOrderAcrossAuthResolvingToAuthRetrying(t *testing.T) {
 		t.Fatalf("recovery[1]=%T, want MutationMessage", afterRecovery[1].Message)
 	}
 }
+
+func TestEvReconnectAllPhases(t *testing.T) {
+	// PhaseDialing: cancels stale dial, bumps connID, resets backoff, dials immediately.
+	s := newTestSession(t, csync.SourceStatic, protocol.NoToken())
+	effDialing := s.Step(csync.EvReconnect{Reason: "BoxUp"})
+	if s.Phase() != csync.PhaseDialing || s.ConnID() != 2 {
+		t.Fatalf("PhaseDialing reconnect: phase=%v connID=%d, want Dialing connID=2", s.Phase(), s.ConnID())
+	}
+	var gotCancelOld, gotNewDial bool
+	for _, e := range effDialing {
+		if x, ok := e.(csync.EffCancelConn); ok && x.ConnID == 1 {
+			gotCancelOld = true
+		}
+		if x, ok := e.(csync.EffStartDial); ok && x.ConnID == 2 && x.LastCloseReason == "BoxUp" {
+			gotNewDial = true
+		}
+	}
+	if !gotCancelOld || !gotNewDial {
+		t.Fatalf("PhaseDialing reconnect effects missing cancel/dial: %+v", effDialing)
+	}
+
+	// PhaseConnected -> PhaseDraining -> immediate dial skipping PhaseBackoff, failing sent Actions and preserving close reason.
+	s.Step(csync.EvDialConnected{ConnID: 2})
+	drainReady(s)
+	actW := s.Step(csync.EvRequest{Type: csync.RequestAction, UdfPath: mustPath(t, "act:run"), Args: protocol.Object(nil)})[0].(csync.EffRequestCreated).WaiterID
+	drainReady(s) // EverAttempted = true
+	effConn := s.Step(csync.EvReconnect{Reason: "NetworkChanged"})
+	if s.Phase() != csync.PhaseDraining {
+		t.Fatalf("PhaseConnected reconnect: phase=%v, want Draining", s.Phase())
+	}
+	var canceledConn2 bool
+	for _, e := range effConn {
+		if cc, ok := e.(csync.EffCancelConn); ok && cc.ConnID == 2 {
+			canceledConn2 = true
+		}
+	}
+	if !canceledConn2 {
+		t.Fatalf("expected EffCancelConn{ConnID: 2}, got %+v", effConn)
+	}
+	// Calling Reconnect again during PhaseDraining remains coalesced and preserves existing lastCloseReason.
+	if effDuringDrain := s.Step(csync.EvReconnect{Reason: "BoxUp2"}); len(effDuringDrain) != 0 {
+		t.Fatalf("expected nil effects during Draining Reconnect, got %+v", effDuringDrain)
+	}
+	s.Step(csync.EvReadExited{ConnID: 2, Reason: "canceled"})
+	effFinish := s.Step(csync.EvWriteExited{ConnID: 2, Reason: "canceled"})
+	if s.Phase() != csync.PhaseDialing || s.ConnID() != 3 {
+		t.Fatalf("expected immediate PhaseDialing connID=3 after drain, got phase=%v connID=%d", s.Phase(), s.ConnID())
+	}
+	var foundImmediateDial, failedAction bool
+	for _, e := range effFinish {
+		if x, ok := e.(csync.EffStartDial); ok && x.ConnID == 3 && x.LastCloseReason == "NetworkChanged" {
+			foundImmediateDial = true
+		}
+		if n, ok := e.(csync.EffNotifyRequest); ok && n.WaiterID == actW && n.Outcome.Kind == csync.FailActionInFlight {
+			failedAction = true
+		}
+		if tm, ok := e.(csync.EffArmTimer); ok && tm.Kind == csync.TimerBackoff {
+			t.Fatal("immediate reconnect must skip TimerBackoff")
+		}
+	}
+	if !foundImmediateDial || !failedAction {
+		t.Fatalf("missing EffStartDial or FailActionInFlight after immediate drain: %+v", effFinish)
+	}
+
+	// Reconnect during an AuthError drain preserves "AuthError" LastCloseReason and skips TimerBackoff.
+	s.Step(csync.EvDialConnected{ConnID: 3})
+	drainReady(s)
+	s.Step(csync.EvServerMessage{ConnID: 3, Message: protocol.AuthErrorMessage{Error: "expired"}})
+	if s.Phase() != csync.PhaseDraining {
+		t.Fatalf("expected PhaseDraining on AuthError, got %v", s.Phase())
+	}
+	s.Step(csync.EvReconnect{Reason: "BoxUp"})
+	s.Step(csync.EvReadExited{ConnID: 3, Reason: "canceled"})
+	effAuthFinish := s.Step(csync.EvWriteExited{ConnID: 3, Reason: "canceled"})
+	var gotAuthReason bool
+	for _, e := range effAuthFinish {
+		if x, ok := e.(csync.EffStartDial); ok && x.ConnID == 4 && x.LastCloseReason == "AuthError" {
+			gotAuthReason = true
+		}
+		if tm, ok := e.(csync.EffArmTimer); ok && tm.Kind == csync.TimerBackoff {
+			t.Fatal("Reconnect during AuthError drain must skip TimerBackoff")
+		}
+	}
+	if !gotAuthReason {
+		t.Fatalf("expected preserved LastCloseReason=AuthError on dial 4, got %+v", effAuthFinish)
+	}
+
+	// PhaseHandshaking -> PhaseDraining -> immediate dial.
+	s2 := newTestSession(t, csync.SourceFetcher, protocol.NoToken())
+	s2.Step(csync.EvDialConnected{ConnID: 1})
+	if s2.Phase() != csync.PhaseHandshaking {
+		t.Fatalf("expected PhaseHandshaking, got %v", s2.Phase())
+	}
+	s2.Step(csync.EvReconnect{Reason: "NetworkChanged"})
+	s2.Step(csync.EvReadExited{ConnID: 1, Reason: "canceled"})
+	s2.Step(csync.EvWriteExited{ConnID: 1, Reason: "canceled"})
+	if s2.Phase() != csync.PhaseDialing || s2.ConnID() != 2 {
+		t.Fatalf("Handshaking reconnect: phase=%v connID=%d, want Dialing connID=2", s2.Phase(), s2.ConnID())
+	}
+
+	// PhaseBackoff -> stops TimerBackoff and dials immediately.
+	s3 := newTestSession(t, csync.SourceStatic, protocol.NoToken())
+	s3.Step(csync.EvDialFailed{ConnID: 1, Reason: "net down"})
+	if s3.Phase() != csync.PhaseBackoff {
+		t.Fatalf("expected PhaseBackoff, got %v", s3.Phase())
+	}
+	effBackoff := s3.Step(csync.EvReconnect{Reason: "NetworkUp"})
+	if s3.Phase() != csync.PhaseDialing || s3.ConnID() != 2 {
+		t.Fatalf("PhaseBackoff reconnect: phase=%v connID=%d, want Dialing connID=2", s3.Phase(), s3.ConnID())
+	}
+	var stoppedBackoff bool
+	for _, e := range effBackoff {
+		if st, ok := e.(csync.EffStopTimer); ok && st.Kind == csync.TimerBackoff {
+			stoppedBackoff = true
+		}
+	}
+	if !stoppedBackoff {
+		t.Fatal("PhaseBackoff reconnect must stop TimerBackoff")
+	}
+
+	// PhaseClosed -> no-op.
+	s3.Step(csync.EvClose{})
+	if effClosed := s3.Step(csync.EvReconnect{Reason: "x"}); effClosed != nil {
+		t.Fatalf("PhaseClosed reconnect must return nil, got %+v", effClosed)
+	}
+}
+
+func TestEvRefreshAuthLifecycleAndSameEpochGuarantee(t *testing.T) {
+	tok1 := mustUserTok(t, "jwt-1")
+	tok2 := mustUserTok(t, "jwt-2")
+	tok3 := mustUserTok(t, "jwt-3")
+
+	// SourceStatic ignores RefreshAuth.
+	sStatic := newTestSession(t, csync.SourceStatic, tok1)
+	if eff := sStatic.Step(csync.EvRefreshAuth{}); eff != nil {
+		t.Fatalf("SourceStatic RefreshAuth must be nil, got %+v", eff)
+	}
+
+	// PhaseDialing records forceNextAuthRefresh so first EvDialConnected passes ForceRefresh=true.
+	s := newTestSession(t, csync.SourceFetcher, protocol.NoToken())
+	if eff := s.Step(csync.EvRefreshAuth{}); eff != nil {
+		t.Fatalf("PhaseDialing RefreshAuth expects nil pending fetch, got %+v", eff)
+	}
+	effDialConn := s.Step(csync.EvDialConnected{ConnID: 1})
+	var initFetch csync.EffStartAuthFetch
+	var hasFetch bool
+	for _, e := range effDialConn {
+		if f, ok := e.(csync.EffStartAuthFetch); ok {
+			initFetch = f
+			hasFetch = true
+		}
+	}
+	if !hasFetch || !initFetch.ForceRefresh {
+		t.Fatalf("expected initial handshake ForceRefresh=true after Dialing RefreshAuth, got %+v", effDialConn)
+	}
+	s.Step(csync.EvAuthFetched{ConnID: 1, AuthGen: initFetch.AuthGen, Success: true, Token: tok1})
+	drainReady(s)
+	s.Step(csync.EvServerMessage{ConnID: 1, Message: mkTransition(0, 0, 0, 1, 1, 5)})
+
+	// Subscribe + populate cache + send in-flight mutation at authEpoch=1.
+	epochBefore := s.AuthEpoch()
+	qPath := mustPath(t, "seat:watch")
+	s.Step(csync.EvSubscribe{UdfPath: qPath, Args: protocol.Object(nil)})
+	drainReady(s)
+	val1 := protocol.Int64(42)
+	s.Step(csync.EvServerMessage{
+		ConnID:  1,
+		Message: mkTransition(1, 1, 5, 2, 1, 10, protocol.StateModification{Kind: protocol.StateModQueryUpdated, QueryID: 0, Value: val1}),
+	})
+	wID := s.Step(csync.EvRequest{Type: csync.RequestMutation, UdfPath: mustPath(t, "dev:rename"), Args: protocol.Object(nil)})[0].(csync.EffRequestCreated).WaiterID
+	drainReady(s) // sends Mutation, EverAttempted=true
+
+	// PhaseConnected + AuthResolved: RefreshAuth runs in-band without advancing authEpoch, clearing cache, or aborting in-flight.
+	effRefresh := s.Step(csync.EvRefreshAuth{})
+	var refreshGen uint64
+	var gotRefreshFetch bool
+	for _, e := range effRefresh {
+		if f, ok := e.(csync.EffStartAuthFetch); ok && f.ForceRefresh {
+			refreshGen = f.AuthGen
+			gotRefreshFetch = true
+		}
+	}
+	if !gotRefreshFetch {
+		t.Fatalf("expected EffStartAuthFetch{ForceRefresh: true}, got %+v", effRefresh)
+	}
+	if s.AuthEpoch() != epochBefore {
+		t.Fatalf("authEpoch changed during in-band refresh: %d -> %d", epochBefore, s.AuthEpoch())
+	}
+
+	effRefDone := s.Step(csync.EvAuthFetched{ConnID: 1, AuthGen: refreshGen, Success: true, Token: tok2})
+	for _, e := range effRefDone {
+		if n, ok := e.(csync.EffNotifyRequest); ok {
+			t.Fatalf("in-band refresh must NOT abort active request %d: %+v", wID, n)
+		}
+	}
+	frames := drainReady(s)
+	if len(frames) != 1 || frames[0].Kind != csync.FrameAuthenticate {
+		t.Fatalf("expected 1 Authenticate frame, got %+v", frames)
+	}
+	authMsg := frames[0].Message.(protocol.AuthenticateMessage)
+	if authMsg.BaseVersion != 1 {
+		t.Fatalf("Authenticate.BaseVersion=%d, want 1", authMsg.BaseVersion)
+	}
+	// Query cache MUST wait behind the elevated identity barrier without emitting ModifyQuerySet,
+	// then serve preserved value to pending & subsequent subscribers once Transition{Identity:2} arrives.
+	scDup := s.Step(csync.EvSubscribe{UdfPath: qPath, Args: protocol.Object(nil)})[0].(csync.EffSubscribeCreated)
+	if scDup.Cached != nil {
+		t.Fatalf("expected nil cache while behind identity barrier, got %+v", scDup)
+	}
+	if rem := drainReady(s); len(rem) != 0 {
+		t.Fatalf("expected no ModifyQuerySet for deduped subscriber, got %+v", rem)
+	}
+
+	// Advance identity barrier to 2 and verify scDup receives preserved value without re-notifying original subscriber.
+	effBarrier := s.Step(csync.EvServerMessage{ConnID: 1, Message: mkTransition(2, 1, 10, 2, 2, 12)})
+	var barrierSubNotifs []csync.EffNotifySubscriber
+	for _, e := range effBarrier {
+		if n, ok := e.(csync.EffNotifySubscriber); ok {
+			barrierSubNotifs = append(barrierSubNotifs, n)
+		}
+	}
+	if len(barrierSubNotifs) != 1 || barrierSubNotifs[0].SubscriberID != scDup.SubscriberID || !barrierSubNotifs[0].Outcome.Value.Equal(val1) || barrierSubNotifs[0].TS != 12 {
+		t.Fatalf("expected single EffNotifySubscriber for scDup(%d) with val=42 ts=12, got %+v", scDup.SubscriberID, barrierSubNotifs)
+	}
+	scAfter := s.Step(csync.EvSubscribe{UdfPath: qPath, Args: protocol.Object(nil)})[0].(csync.EffSubscribeCreated)
+	if scAfter.Cached == nil || !scAfter.Cached.Value.Equal(val1) || scAfter.CachedTS != 12 {
+		t.Fatalf("expected preserved cache(val=42, ts=12), got %+v", scAfter)
+	}
+
+	// Satisfy in-flight mutation across the same-epoch refresh.
+	tsMut := protocol.Timestamp(15)
+	effMut := s.Step(csync.EvServerMessage{
+		ConnID:  1,
+		Message: protocol.MutationResponseMessage{RequestID: 0, Success: true, Value: protocol.Int64(7), TS: &tsMut},
+	})
+	if len(effMut) == 0 {
+		t.Fatalf("expected inactivity timer refresh on MutationResponseMessage, got empty effects")
+	}
+	for _, e := range effMut {
+		if _, ok := e.(csync.EffNotifyRequest); ok {
+			t.Fatalf("expected mutation to wait for Transition TS>=15 without immediate EffNotifyRequest, got %+v", effMut)
+		}
+	}
+	effMutTr := s.Step(csync.EvServerMessage{ConnID: 1, Message: mkTransition(2, 2, 12, 2, 2, 15)})
+	var mutCompleted bool
+	for _, e := range effMutTr {
+		if n, ok := e.(csync.EffNotifyRequest); ok && n.WaiterID == wID && n.Outcome.Kind == csync.FailNone && n.Outcome.TS == 15 {
+			mutCompleted = true
+		}
+	}
+	if !mutCompleted {
+		t.Fatalf("in-flight mutation did not complete with TS=15 across in-band refresh: %+v", effMutTr)
+	}
+
+	findForceFetchGen := func(eff []csync.Effect) (uint64, bool) {
+		for _, e := range eff {
+			if f, ok := e.(csync.EffStartAuthFetch); ok && f.ForceRefresh {
+				return f.AuthGen, true
+			}
+		}
+		return 0, false
+	}
+
+	// B1 regression: failed in-band RefreshAuth stays AuthResolved (keeps active token & invariant),
+	// schedules TimerAuthRetry for silent in-band recovery, and preserves cache/epoch on recovery.
+	effRefFail := s.Step(csync.EvRefreshAuth{})
+	genFail, okFail := findForceFetchGen(effRefFail)
+	if !okFail {
+		t.Fatalf("expected ForceRefresh fetch in %+v", effRefFail)
+	}
+	effFailOut := s.Step(csync.EvAuthFetched{ConnID: 1, AuthGen: genFail, Success: false, ErrType: "temp"})
+	if s.AuthResolution() != csync.AuthResolved {
+		t.Fatalf("in-band refresh failure must stay AuthResolved, got %v", s.AuthResolution())
+	}
+	if s.ConnectionState().AuthState != csync.PublicAuthAuthenticated {
+		t.Fatalf("in-band refresh failure must keep PublicAuthAuthenticated, got %v", s.ConnectionState().AuthState)
+	}
+	var armedRetry bool
+	for _, e := range effFailOut {
+		if tm, ok := e.(csync.EffArmTimer); ok && tm.Kind == csync.TimerAuthRetry && tm.Gen == genFail {
+			armedRetry = true
+		}
+	}
+	if !armedRetry {
+		t.Fatalf("expected TimerAuthRetry armed for gen=%d, got %+v", genFail, effFailOut)
+	}
+
+	effRetryFire := s.Step(csync.EvAuthRetryFired{ConnID: 1, AuthGen: genFail})
+	genRetry, okRetry := findForceFetchGen(effRetryFire)
+	if !okRetry {
+		t.Fatalf("expected ForceRefresh on EvAuthRetryFired, got %+v", effRetryFire)
+	}
+	s.Step(csync.EvAuthFetched{ConnID: 1, AuthGen: genRetry, Success: true, Token: tok3})
+	drainReady(s)
+	s.Step(csync.EvServerMessage{ConnID: 1, Message: mkTransition(2, 2, 15, 2, 3, 20)})
+	if s.AuthEpoch() != epochBefore {
+		t.Fatalf("epoch changed across in-band retry recovery: %d -> %d", epochBefore, s.AuthEpoch())
+	}
+	scRetryCache := s.Step(csync.EvSubscribe{UdfPath: qPath, Args: protocol.Object(nil)})[0].(csync.EffSubscribeCreated)
+	if scRetryCache.Cached == nil || !scRetryCache.Cached.Value.Equal(val1) || scRetryCache.CachedTS != 20 {
+		t.Fatalf("expected preserved cache(42, ts=20) after in-band retry recovery, got %+v", scRetryCache)
+	}
+
+	// B1 race regression: EvSetAuthFetcher after failed in-band refresh MUST raise authFence so new-epoch requests never leak ahead of Authenticate.
+	effRef3 := s.Step(csync.EvRefreshAuth{})
+	genFail2, _ := findForceFetchGen(effRef3)
+	s.Step(csync.EvAuthFetched{ConnID: 1, AuthGen: genFail2, Success: false, ErrType: "idp_down"})
+	s.Step(csync.EvSetAuthFetcher{})
+	if s.AuthResolution() != csync.AuthResolving || !s.FenceActive() {
+		t.Fatalf("expected AuthResolving with FenceActive=true, got res=%v fence=%v", s.AuthResolution(), s.FenceActive())
+	}
+	reqBlocked := s.Step(csync.EvRequest{Type: csync.RequestMutation, UdfPath: mustPath(t, "dev:fenced"), Args: protocol.Object(nil)})[0].(csync.EffRequestCreated).WaiterID
+	_ = reqBlocked
+	nextF, hasNext := s.NextReady()
+	if !hasNext || nextF.Kind != csync.FrameAuthenticate || nextF.Message.(protocol.AuthenticateMessage).Token.Kind() != protocol.AuthKindNone {
+		t.Fatalf("expected Authenticate(None) before fence, got %+v hasNext=%v", nextF, hasNext)
+	}
+	s.PopReady()
+	if leaked, hasLeak := s.NextReady(); hasLeak {
+		t.Fatalf("new-epoch request leaked ahead of authFence: %+v", leaked)
+	}
+
+	// H1 regression: identity kind change (User -> NoToken) and Admin actingAs change MUST bump authEpoch and clear cache.
+	sH1 := newTestSession(t, csync.SourceFetcher, protocol.NoToken())
+	sH1.Step(csync.EvDialConnected{ConnID: 1})
+	// RefreshAuth during PhaseHandshaking bumps authGen and issues ForceRefresh.
+	effHSRef := sH1.Step(csync.EvRefreshAuth{})
+	genHS, okHS := findForceFetchGen(effHSRef)
+	if !okHS {
+		t.Fatalf("expected PhaseHandshaking RefreshAuth ForceRefresh, got %+v", effHSRef)
+	}
+	sH1.Step(csync.EvAuthFetched{ConnID: 1, AuthGen: genHS, Success: true, Token: tok1})
+	drainReady(sH1)
+	sH1.Step(csync.EvServerMessage{ConnID: 1, Message: mkTransition(0, 0, 0, 1, 1, 1)})
+	sH1.Step(csync.EvSubscribe{UdfPath: qPath, Args: protocol.Object(nil)})
+	drainReady(sH1)
+	sH1.Step(csync.EvServerMessage{
+		ConnID:  1,
+		Message: mkTransition(1, 1, 1, 2, 1, 2, protocol.StateModification{Kind: protocol.StateModQueryUpdated, QueryID: 0, Value: val1}),
+	})
+
+	// Return NoToken from RefreshAuth -> bumps authEpoch to 2, clears cache, emits Authenticate(None).
+	effNoneRef := sH1.Step(csync.EvRefreshAuth{})
+	genNone, _ := findForceFetchGen(effNoneRef)
+	sH1.Step(csync.EvAuthFetched{ConnID: 1, AuthGen: genNone, Success: true, Token: protocol.NoToken()})
+	if sH1.AuthEpoch() != 2 {
+		t.Fatalf("expected authEpoch=2 on User->NoToken RefreshAuth, got %d", sH1.AuthEpoch())
+	}
+	if sH1.ConnectionState().AuthState != csync.PublicAuthNone {
+		t.Fatalf("expected PublicAuthNone, got %v", sH1.ConnectionState().AuthState)
+	}
+	framesNone := drainReady(sH1)
+	if len(framesNone) != 1 || framesNone[0].Kind != csync.FrameAuthenticate || framesNone[0].Message.(protocol.AuthenticateMessage).Token.Kind() != protocol.AuthKindNone {
+		t.Fatalf("expected Authenticate(None), got %+v", framesNone)
+	}
+	scCleared := sH1.Step(csync.EvSubscribe{UdfPath: qPath, Args: protocol.Object(nil)})[0].(csync.EffSubscribeCreated)
+	if scCleared.Cached != nil {
+		t.Fatalf("expected cleared cache immediately after identity change to NoToken, got %+v", scCleared)
+	}
+	sH1.Step(csync.EvServerMessage{
+		ConnID:  1,
+		Message: mkTransition(2, 1, 2, 2, 2, 3, protocol.StateModification{Kind: protocol.StateModQueryUpdated, QueryID: 0, Value: protocol.Int64(0)}),
+	})
+	scAnon := sH1.Step(csync.EvSubscribe{UdfPath: qPath, Args: protocol.Object(nil)})[0].(csync.EffSubscribeCreated)
+	if scAnon.Cached == nil || !scAnon.Cached.Value.Equal(protocol.Int64(0)) || scAnon.CachedTS != 3 {
+		t.Fatalf("expected epoch-2 anonymous cache(0, ts=3), got %+v", scAnon)
+	}
+
+	// Admin actingAs change via RefreshAuth also bumps authEpoch and clears cache.
+	idA, err := protocol.NewUserIdentity(protocol.UserIdentityInput{Issuer: "https://issuer", Subject: "user-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idB, err := protocol.NewUserIdentity(protocol.UserIdentityInput{Issuer: "https://issuer", Subject: "user-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminA, err := protocol.AdminToken("deploy-key", idA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminB, err := protocol.AdminToken("deploy-key", idB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	effAdm1 := sH1.Step(csync.EvRefreshAuth{})
+	genAdm1, _ := findForceFetchGen(effAdm1)
+	sH1.Step(csync.EvAuthFetched{ConnID: 1, AuthGen: genAdm1, Success: true, Token: adminA})
+	if sH1.AuthEpoch() != 3 {
+		t.Fatalf("expected authEpoch=3 on NoToken->AdminA, got %d", sH1.AuthEpoch())
+	}
+	drainReady(sH1)
+	sH1.Step(csync.EvServerMessage{ConnID: 1, Message: mkTransition(2, 2, 3, 2, 3, 4)})
+	effAdm2 := sH1.Step(csync.EvRefreshAuth{})
+	genAdm2, _ := findForceFetchGen(effAdm2)
+	sH1.Step(csync.EvAuthFetched{ConnID: 1, AuthGen: genAdm2, Success: true, Token: adminB})
+	if sH1.AuthEpoch() != 4 {
+		t.Fatalf("expected authEpoch=4 on Admin(user-a)->Admin(user-b), got %d", sH1.AuthEpoch())
+	}
+	framesAdmB := drainReady(sH1)
+	if len(framesAdmB) != 1 || framesAdmB[0].Kind != csync.FrameAuthenticate {
+		t.Fatalf("expected Authenticate(adminB), got %+v", framesAdmB)
+	}
+}
+
+func TestLogicalTimestampPropagationInSync(t *testing.T) {
+	s := newTestSession(t, csync.SourceStatic, protocol.NoToken())
+	s.Step(csync.EvDialConnected{ConnID: 1})
+	drainReady(s)
+	s.Step(csync.EvServerMessage{ConnID: 1, Message: mkTransition(0, 0, 0, 1, 1, 100)})
+
+	qPath := mustPath(t, "items:list")
+	s.Step(csync.EvSubscribe{UdfPath: qPath, Args: protocol.Object(nil)})
+	drainReady(s)
+
+	effTr := s.Step(csync.EvServerMessage{
+		ConnID:  1,
+		Message: mkTransition(1, 1, 100, 2, 1, 250, protocol.StateModification{Kind: protocol.StateModQueryUpdated, QueryID: 0, Value: protocol.Int64(9)}),
+	})
+	var gotSubTS, gotWatchAllTS bool
+	for _, e := range effTr {
+		if x, ok := e.(csync.EffNotifySubscriber); ok && x.TS == 250 {
+			gotSubTS = true
+		}
+		if x, ok := e.(csync.EffNotifyWatchAll); ok && x.TS == 250 {
+			gotWatchAllTS = true
+		}
+	}
+	if !gotSubTS || !gotWatchAllTS {
+		t.Fatalf("expected TS=250 on NotifySubscriber and NotifyWatchAll, got %+v", effTr)
+	}
+
+	snap, snapTS, ok := s.Snapshot()
+	if !ok || len(snap) != 1 || snapTS != 250 {
+		t.Fatalf("Snapshot()=(len=%d, ts=%d, ok=%v), want (1, 250, true)", len(snap), snapTS, ok)
+	}
+	scCached := s.Step(csync.EvSubscribe{UdfPath: qPath, Args: protocol.Object(nil)})[0].(csync.EffSubscribeCreated)
+	if scCached.CachedTS != 250 {
+		t.Fatalf("CachedTS=%d, want 250", scCached.CachedTS)
+	}
+}

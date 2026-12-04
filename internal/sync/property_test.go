@@ -88,6 +88,9 @@ func runPropertyTrace(t *testing.T, seed uint64, steps int) {
 	}
 
 	processEffects := func(eff []csync.Effect) {
+		if s.Phase() == csync.PhaseConnected && s.AuthResolution() != csync.AuthResolved && !s.FenceActive() {
+			t.Fatalf("seed %d: invariant violated: PhaseConnected with authResolution=%v but fenceActive=false", seed, s.AuthResolution())
+		}
 		for _, e := range eff {
 			switch x := e.(type) {
 			case csync.EffStartDial:

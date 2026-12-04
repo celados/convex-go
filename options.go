@@ -3,6 +3,7 @@ package convex
 import (
 	"fmt"
 	"log/slog"
+	"net/http"
 	"time"
 
 	"github.com/celados/convex-go/internal/transport"
@@ -181,6 +182,18 @@ func WithBackoffResetWindow(d time.Duration) Option {
 			return fmt.Errorf("%w: backoffResetWindow must be positive", ErrInvalidConfig)
 		}
 		cfg.backoffResetWindow = d
+		return nil
+	}
+}
+
+// WithHTTPClient configures the *http.Client used for WebSocket upgrades.
+// Any custom Transport on hc must support HTTP/1.1 Upgrade requests.
+func WithHTTPClient(hc *http.Client) Option {
+	return func(cfg *clientConfig) error {
+		if hc == nil {
+			return fmt.Errorf("%w: httpClient cannot be nil", ErrInvalidConfig)
+		}
+		cfg.dialer = transport.WebSocketDialer{HTTPClient: hc}
 		return nil
 	}
 }
