@@ -516,7 +516,11 @@ func (c *Client) SetAuthFetcher(ctx context.Context, fetcher AuthFetcher) error 
 }
 
 // RefreshAuth triggers a dynamic AuthFetcher call with forceRefresh=true and re-authenticates
-// on the active connection without advancing authEpoch, clearing query caches, or aborting in-flight requests.
+// on the active connection without clearing caches or aborting in-flight requests when the identity
+// kind/actingAs stays the same (use SetAuth/SetAuthFetcher/ClearAuth to switch accounts; identity
+// kind or actingAs changes advance authEpoch and clear cached query results). Sending Authenticate
+// elevates syncBarrier.Identity until acknowledged by a server Transition. RefreshAuth is a no-op
+// returning nil when no dynamic AuthFetcher is configured.
 func (c *Client) RefreshAuth(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -528,7 +532,8 @@ func (c *Client) RefreshAuth(ctx context.Context) error {
 }
 
 // Reconnect immediately drains any active or connecting WebSocket and dials a fresh connection
-// without waiting for exponential backoff.
+// without waiting for exponential backoff. Any already-sent in-flight Action fails with
+// ErrActionInFlight, while unacknowledged mutations replay cleanly on the next connection.
 func (c *Client) Reconnect(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err

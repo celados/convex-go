@@ -187,6 +187,7 @@ func WithBackoffResetWindow(d time.Duration) Option {
 }
 
 // WithHTTPClient configures the *http.Client used for WebSocket upgrades.
+// Any custom Transport on hc must support HTTP/1.1 Upgrade requests.
 func WithHTTPClient(hc *http.Client) Option {
 	return func(cfg *clientConfig) error {
 		if hc == nil {

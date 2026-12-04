@@ -81,7 +81,10 @@ func (r FunctionResult) withTS(ts uint64) FunctionResult {
 	return r
 }
 
-// TS returns the Convex logical timestamp at which this query result was observed.
+// TS returns the Convex logical timestamp of the Transition snapshot at which
+// this query result was published or cached. Unchanged query values on live
+// subscriptions are not re-delivered on later transitions; use QueryResults.TS()
+// on WatchAll for global cross-query freshness barriers.
 func (r FunctionResult) TS() uint64 {
 	return r.ts
 }
@@ -106,7 +109,7 @@ func (r FunctionResult) Unwrap() (Value, error) {
 	return r.value, r.err
 }
 
-// Equal compares two FunctionResults deeply.
+// Equal compares two FunctionResults deeply. TS metadata is excluded.
 func (r FunctionResult) Equal(other FunctionResult) bool {
 	if (r.err == nil) != (other.err == nil) {
 		return false

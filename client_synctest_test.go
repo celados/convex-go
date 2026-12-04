@@ -1284,8 +1284,8 @@ func TestSynctestTSAccessorsOnSubscribeCacheWatchAllAndMutation(t *testing.T) {
 			t.Fatalf("MutationResult=%+v, want Value=2 TS=150", mr)
 		}
 		res1Updated, err := sub1.Next(ctx)
-		if err != nil || res1Updated.TS() < mr.TS {
-			t.Fatalf("sub update TS=%d < mutation settled TS=%d (err=%v)", res1Updated.TS(), mr.TS, err)
+		if err != nil || res1Updated.TS() != 160 || res1Updated.TS() < mr.TS {
+			t.Fatalf("sub update TS=%d (want 160 >= %d, err=%v)", res1Updated.TS(), mr.TS, err)
 		}
 	})
 }

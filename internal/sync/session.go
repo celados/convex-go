@@ -150,6 +150,7 @@ type Session struct {
 
 	immediateReconnect   bool
 	inBandRefreshing     bool
+	inBandRetryPending   bool
 	forceNextAuthRefresh bool
 
 	authBackoff           backoff.Backoff
@@ -388,6 +389,9 @@ func (s *Session) ConnID() uint64 { return s.connID }
 // AuthEpoch returns the current auth epoch (starts at 1).
 func (s *Session) AuthEpoch() uint64 { return s.authEpoch }
 
+// FenceActive reports whether outbox forwarding is currently paused behind authFence.
+func (s *Session) FenceActive() bool { return s.fenceActive }
+
 // MaxObservedTimestamp returns the highest timestamp observed by Core.
 func (s *Session) MaxObservedTimestamp() *protocol.Timestamp {
 	return s.core.MaxObservedTimestamp()
@@ -524,14 +528,24 @@ func (s *Session) Step(ev Event) []Effect {
 		eff = append(eff, s.handleAuthOutcome(false, protocol.NoToken(), "AuthFetchTimeout")...)
 
 	case EvAuthRetryFired:
-		if e.ConnID != s.connID || s.phase != PhaseConnected || s.authResolution != AuthRetrying {
+		if e.ConnID != s.connID || s.phase != PhaseConnected {
 			return nil
 		}
-		s.authGen++
-		eff = append(eff,
-			EffArmTimer{Kind: TimerAuthFetch, ConnID: s.connID, Gen: s.authGen, Delay: s.cfg.AuthFetchTimeout},
-			EffStartAuthFetch{ConnID: s.connID, AuthGen: s.authGen, ForceRefresh: true},
-		)
+		if s.authResolution == AuthRetrying {
+			s.authGen++
+			eff = append(eff,
+				EffArmTimer{Kind: TimerAuthFetch, ConnID: s.connID, Gen: s.authGen, Delay: s.cfg.AuthFetchTimeout},
+				EffStartAuthFetch{ConnID: s.connID, AuthGen: s.authGen, ForceRefresh: true},
+			)
+		} else if s.authResolution == AuthResolved && s.inBandRetryPending && e.AuthGen == s.authGen {
+			s.inBandRetryPending = false
+			s.inBandRefreshing = true
+			s.authGen++
+			eff = append(eff,
+				EffArmTimer{Kind: TimerAuthFetch, ConnID: s.connID, Gen: s.authGen, Delay: s.cfg.AuthFetchTimeout},
+				EffStartAuthFetch{ConnID: s.connID, AuthGen: s.authGen, ForceRefresh: true},
+			)
+		}
 
 	case EvServerMessage:
 		if e.ConnID != s.connID || (s.phase != PhaseHandshaking && s.phase != PhaseConnected) {
@@ -687,6 +701,7 @@ func (s *Session) handleSetAuthStatic(tok protocol.AuthToken) []Effect {
 	s.authSource = SourceStatic
 	s.desiredStatic = tok.Clone()
 	s.inBandRefreshing = false
+	s.inBandRetryPending = false
 	s.forceNextAuthRefresh = false
 	s.authGen++
 	s.authEpoch++
@@ -725,6 +740,7 @@ func (s *Session) handleSetAuthFetcher() []Effect {
 	s.authSource = SourceFetcher
 	s.desiredStatic = protocol.NoToken()
 	s.inBandRefreshing = false
+	s.inBandRetryPending = false
 	s.forceNextAuthRefresh = false
 	s.authGen++
 	s.authEpoch++
@@ -767,6 +783,7 @@ func (s *Session) handleRefreshAuth() []Effect {
 	}
 	switch s.phase {
 	case PhaseDialing, PhaseDraining, PhaseBackoff:
+		// Only PhaseDialing before first connect reads forceNextAuthRefresh; subsequent dials already force-refresh because connectionCount > 0.
 		s.forceNextAuthRefresh = true
 		return nil
 
@@ -780,13 +797,10 @@ func (s *Session) handleRefreshAuth() []Effect {
 
 	case PhaseConnected:
 		s.forceNextAuthRefresh = false
+		s.inBandRetryPending = false
 		s.authGen++
 		if s.authResolution == AuthResolved {
 			s.inBandRefreshing = true
-			return []Effect{
-				EffArmTimer{Kind: TimerAuthFetch, ConnID: s.connID, Gen: s.authGen, Delay: s.cfg.AuthFetchTimeout},
-				EffStartAuthFetch{ConnID: s.connID, AuthGen: s.authGen, ForceRefresh: true},
-			}
 		}
 		return []Effect{
 			EffStopTimer{Kind: TimerAuthRetry},
@@ -822,7 +836,9 @@ func (s *Session) handleReconnect(reason string) []Effect {
 
 	case PhaseDraining:
 		s.immediateReconnect = true
-		s.lastCloseReason = reason
+		if s.lastCloseReason == "" {
+			s.lastCloseReason = reason
+		}
 		s.cfg.Backoff.Reset()
 		return nil
 
@@ -851,9 +867,20 @@ func (s *Session) startImmediateDial() []Effect {
 	}
 }
 
+func sameAuthIdentity(a, b protocol.AuthToken) bool {
+	if a.Kind() != b.Kind() {
+		return false
+	}
+	if a.Kind() == protocol.AuthKindAdmin {
+		return a.ActingAs().Equal(b.ActingAs())
+	}
+	return true
+}
+
 func (s *Session) handleAuthOutcome(success bool, tok protocol.AuthToken, errType string) []Effect {
 	wasInBand := s.inBandRefreshing
 	s.inBandRefreshing = false
+	s.inBandRetryPending = false
 
 	var eff []Effect
 	if success && tok.IsValid() {
@@ -869,8 +896,14 @@ func (s *Session) handleAuthOutcome(success bool, tok protocol.AuthToken, errTyp
 		if s.phase == PhaseHandshaking {
 			eff = append(eff, s.replayAndEnterConnected(tok, AuthResolved)...)
 		} else if wasInBand && s.authResolution == AuthResolved {
-			// Same-identity in-band refresh keeps cache, barrier-clean queries, and in-flight requests intact.
-			s.enqueueAuthenticate(tok)
+			if !sameAuthIdentity(s.activeToken, tok) {
+				// Identity kind or Admin actingAs changed on RefreshAuth; isolate subsequent requests in a new authEpoch.
+				s.authEpoch++
+				s.core.clearLatestResults()
+			}
+			if tok.Kind() != protocol.AuthKindNone || s.activeToken.Kind() != protocol.AuthKindNone {
+				s.enqueueAuthenticate(tok)
+			}
 			eff = append(eff, s.emitConnEvent(PublicConnected, newAuthState)...)
 		} else {
 			eff = append(eff, s.resolveAuthFence(tok)...)
@@ -885,6 +918,15 @@ func (s *Session) handleAuthOutcome(success bool, tok protocol.AuthToken, errTyp
 		errType = "AuthFetchError"
 	}
 	eff = append(eff, EffLog{Level: "warn", Message: "auth token fetch failed", ErrType: errType})
+
+	if wasInBand && s.phase == PhaseConnected && s.authResolution == AuthResolved {
+		// Active token stays valid on the wire; stay AuthResolved so authResolution != AuthResolved => fenceActive holds,
+		// and schedule a silent in-band retry without disturbing in-flight requests or incrementing authRetryCount.
+		s.inBandRetryPending = true
+		delay := s.authBackoff.Fail()
+		eff = append(eff, EffArmTimer{Kind: TimerAuthRetry, ConnID: s.connID, Gen: s.authGen, Delay: delay})
+		return eff
+	}
 
 	s.authRetryCount++
 
@@ -1286,6 +1328,7 @@ func (s *Session) enterDraining(reason string) []Effect {
 	s.phase = PhaseDraining
 	s.authResolution = AuthResolved
 	s.inBandRefreshing = false
+	s.inBandRetryPending = false
 	var eff []Effect
 	eff = append(eff,
 		EffStopTimer{Kind: TimerAuthFetch},
@@ -1375,6 +1418,7 @@ func (s *Session) enterClosed() []Effect {
 	s.phase = PhaseClosed
 	s.immediateReconnect = false
 	s.inBandRefreshing = false
+	s.inBandRetryPending = false
 	s.forceNextAuthRefresh = false
 	var eff []Effect
 	eff = append(eff,
