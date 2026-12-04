@@ -1919,3 +1919,84 @@ func TestSynctestMutationOnlineCloseAfterSendReturnsUnknown(t *testing.T) {
 		}
 	})
 }
+
+func TestSynctestMutationOnlineCompletedResponseBeforeDisconnectReturnsResult(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		tok, _ := UserToken("jwt-user")
+		dialer := testutil.NewMockDialer(nil)
+		c, err := NewClient(
+			"https://example.convex.cloud",
+			synctestClientOpts(
+				dialer,
+				WithAuth(tok),
+				WithBackoff(50*time.Millisecond, time.Second),
+			)...,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close() }()
+
+		conn1, err := dialer.WaitDialed(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn1.WaitSentAtLeast(ctx, 2); err != nil {
+			t.Fatal(err)
+		}
+		conn1.SendServerMessage(protocol.TransitionMessage{
+			StartVersion: protocol.StateVersion{},
+			EndVersion:   protocol.StateVersion{QuerySet: 1, Identity: 1, TS: 1},
+		})
+		synctest.Wait()
+
+		resCh := make(chan MutationResult, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			mr, mErr := c.MutationOnline(ctx, "devices:rename", Args{"name": MustString("committed")})
+			resCh <- mr
+			errCh <- mErr
+		}()
+		sent, err := conn1.WaitSentAtLeast(ctx, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reqID := sent[2].(protocol.MutationMessage).RequestID
+		tsCommit := protocol.Timestamp(50)
+		conn1.SendServerMessage(protocol.MutationResponseMessage{
+			RequestID: reqID,
+			Success:   true,
+			Value:     protocol.Int64(42),
+			TS:        &tsCommit,
+		})
+		synctest.Wait()
+
+		// Drop conn1 before Transition{TS:50} arrives -> must return the already-committed Value and TS, NOT ErrUnknown.
+		conn1.FailRead(errors.New("drop before transition"))
+		synctest.Wait()
+
+		if mErr := <-errCh; mErr != nil {
+			t.Fatalf("expected committed MutationResult before disconnect, got err=%v", mErr)
+		}
+		if mr := <-resCh; mr.TS != 50 || !mr.Value.Equal(Int64(42)) {
+			t.Fatalf("mr=%+v, want Value=42 TS=50", mr)
+		}
+
+		// Reconnect should not replay the already-committed mutation.
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+		conn2, err := dialer.WaitDialed(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn2.WaitSentAtLeast(ctx, 2); err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range conn2.SentMessages() {
+			if _, isMut := m.(protocol.MutationMessage); isMut {
+				t.Fatalf("already-committed Mutation unexpectedly replayed on conn2: %#v", m)
+			}
+		}
+	})
+}

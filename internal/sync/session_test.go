@@ -1606,8 +1606,8 @@ func TestEvRequestOnlineDisconnectBeforeAndAfterSend(t *testing.T) {
 		}
 	}
 
-	// Case C: PopReady + MutationResponse(StatusCompleted) + EvReadExited BEFORE Transition -> FailUnknown,
-	// then reconnect Transition cleans up silently without duplicate notification.
+	// Case C (M1): PopReady + MutationResponse(StatusCompleted) + EvReadExited BEFORE Transition
+	// delivers the already-committed Value and TS immediately and removes the request (no replay).
 	sC := newTestSession(t, csync.SourceStatic, tok)
 	sC.Step(csync.EvDialConnected{ConnID: 1})
 	drainReady(sC)
@@ -1642,21 +1642,26 @@ func TestEvRequestOnlineDisconnectBeforeAndAfterSend(t *testing.T) {
 			gotNotifC = &out
 		}
 	}
-	if gotNotifC == nil || gotNotifC.Kind != csync.FailUnknown {
-		t.Fatalf("Case C: expected FailUnknown before visibility Transition, got %#v", gotNotifC)
+	if gotNotifC == nil || gotNotifC.Kind != csync.FailNone || gotNotifC.TS != 50 || !gotNotifC.Result.Value.Equal(protocol.Int64(1)) {
+		t.Fatalf("Case C: expected FailNone(1, ts=50) for completed online mutation on drain, got %#v", gotNotifC)
 	}
 	sC.Step(csync.EvWriteExited{ConnID: 1, Reason: "eof"})
 	sC.Step(csync.EvBackoffFired{})
 	sC.Step(csync.EvDialConnected{ConnID: 2})
-	drainReady(sC)
+	for _, fr := range drainReady(sC) {
+		if fr.Kind == csync.FrameRequest {
+			t.Fatalf("Case C: already-completed online request unexpectedly replayed: %#v", fr)
+		}
+	}
 	effTRC := sC.Step(csync.EvServerMessage{ConnID: 2, Message: mkTransition(0, 0, 0, 1, 1, 50)})
 	for _, e := range effTRC {
 		if _, ok := e.(csync.EffNotifyRequest); ok {
-			t.Fatalf("Case C: unexpected notification on post-FailUnknown Transition: %#v", e)
+			t.Fatalf("Case C: unexpected notification on reconnect Transition: %#v", e)
 		}
 	}
 
-	// Case D: EvClose returns FailUnknown for EverAttempted online write, and FailClientClosed for !EverAttempted.
+	// Case D: EvClose returns FailUnknown for EverAttempted online write, FailNone for StatusCompleted
+	// online write, and FailClientClosed for !EverAttempted.
 	sD := newTestSession(t, csync.SourceStatic, tok)
 	sD.Step(csync.EvDialConnected{ConnID: 1})
 	drainReady(sD)
@@ -1667,6 +1672,23 @@ func TestEvRequestOnlineDisconnectBeforeAndAfterSend(t *testing.T) {
 		OnlineOnly: true,
 	})[0].(csync.EffRequestCreated).WaiterID
 	drainReady(sD) // sentClose becomes EverAttempted=true
+	wDoneClose := sD.Step(csync.EvRequest{
+		Type:       csync.RequestMutation,
+		UdfPath:    mutPath,
+		Args:       protocol.Object(nil),
+		OnlineOnly: true,
+	})[0].(csync.EffRequestCreated).WaiterID
+	doneReqID := drainReady(sD)[0].RequestID
+	tsClose := protocol.Timestamp(99)
+	sD.Step(csync.EvServerMessage{
+		ConnID: 1,
+		Message: protocol.MutationResponseMessage{
+			RequestID: doneReqID,
+			Success:   true,
+			Value:     protocol.Int64(9),
+			TS:        &tsClose,
+		},
+	})
 	wUnsentClose := sD.Step(csync.EvRequest{
 		Type:       csync.RequestMutation,
 		UdfPath:    mutPath,
@@ -1675,16 +1697,166 @@ func TestEvRequestOnlineDisconnectBeforeAndAfterSend(t *testing.T) {
 	})[0].(csync.EffRequestCreated).WaiterID
 	// Do NOT drainReady(sD) so wUnsentClose remains !EverAttempted.
 	effClose := sD.Step(csync.EvClose{})
-	outcomes := make(map[uint64]csync.RequestFailureKind)
+	outcomes := make(map[uint64]csync.RequestOutcome)
 	for _, e := range effClose {
 		if x, ok := e.(csync.EffNotifyRequest); ok {
-			outcomes[x.WaiterID] = x.Outcome.Kind
+			outcomes[x.WaiterID] = x.Outcome
 		}
 	}
-	if outcomes[wSentClose] != csync.FailUnknown {
-		t.Fatalf("Case D: sent online waiter got %v on Close, want FailUnknown", outcomes[wSentClose])
+	if outcomes[wSentClose].Kind != csync.FailUnknown {
+		t.Fatalf("Case D: sent online waiter got %v on Close, want FailUnknown", outcomes[wSentClose].Kind)
 	}
-	if outcomes[wUnsentClose] != csync.FailClientClosed {
-		t.Fatalf("Case D: unsent online waiter got %v on Close, want FailClientClosed", outcomes[wUnsentClose])
+	if outcomes[wDoneClose].Kind != csync.FailNone || outcomes[wDoneClose].TS != 99 {
+		t.Fatalf("Case D: completed online waiter got %+v on Close, want FailNone TS=99", outcomes[wDoneClose])
+	}
+	if outcomes[wUnsentClose].Kind != csync.FailClientClosed {
+		t.Fatalf("Case D: unsent online waiter got %v on Close, want FailClientClosed", outcomes[wUnsentClose].Kind)
+	}
+}
+
+func TestFailStaleEpochClearsAttemptedBehindAuthFenceH1(t *testing.T) {
+	tokA := mustUserTok(t, "jwt-A")
+	adminTok, err := protocol.AdminToken("deploy-key", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s := newTestSession(t, csync.SourceFetcher, protocol.NoToken())
+	s.Step(csync.EvDialConnected{ConnID: 1})
+	s.Step(csync.EvAuthFetched{ConnID: 1, AuthGen: 1, Success: true, Token: tokA})
+	drainReady(s)
+
+	// Send a normal mutation in epoch 1 (EverAttempted=true), then drop before response.
+	wOld := s.Step(csync.EvRequest{
+		Type:    csync.RequestMutation,
+		UdfPath: mustPath(t, "m:userOwned"),
+		Args:    protocol.Object(nil),
+	})[0].(csync.EffRequestCreated).WaiterID
+	drainReady(s)
+
+	s.Step(csync.EvReadExited{ConnID: 1, Reason: "eof"})
+	s.Step(csync.EvWriteExited{ConnID: 1, Reason: "eof"})
+	s.Step(csync.EvBackoffFired{})
+	s.Step(csync.EvDialConnected{ConnID: 2})
+
+	// Handshake fetch fails -> session enters Connected + AuthRetrying with epoch-1 mutation behind authFence.
+	effFailHS := s.Step(csync.EvAuthFetched{ConnID: 2, AuthGen: 2, Success: false, ErrType: "err"})
+	_ = effFailHS
+	drainReady(s) // only MQS{0->1}; epoch-1 mutation stays fenced.
+
+	// Switch identity to Admin -> H1 requires aborting the fenced stale-epoch mutation even though EverAttempted=true!
+	effSwitch := s.Step(csync.EvSetAuthStatic{Token: adminTok})
+	var gotAuthChanged bool
+	for _, e := range effSwitch {
+		if x, ok := e.(csync.EffNotifyRequest); ok && x.WaiterID == wOld && x.Outcome.Kind == csync.FailAuthChanged {
+			gotAuthChanged = true
+		}
+	}
+	if !gotAuthChanged {
+		t.Fatalf("H1: expected FailAuthChanged for fenced stale-epoch EverAttempted request, got %#v", effSwitch)
+	}
+
+	// Only Authenticate(admin) may hit the wire on conn 2; epoch-1 mutation MUST NOT execute under adminTok!
+	frames := drainReady(s)
+	for _, fr := range frames {
+		if fr.Kind == csync.FrameRequest {
+			t.Fatalf("H1: stale epoch-1 mutation leaked under admin token: %#v", fr)
+		}
+	}
+}
+
+func TestCompletedMutationRemovedFromOutboxOnTransitionM3(t *testing.T) {
+	tokA := mustUserTok(t, "jwt-A")
+	tokB := mustUserTok(t, "jwt-B")
+	s := newTestSession(t, csync.SourceFetcher, protocol.NoToken())
+	s.Step(csync.EvDialConnected{ConnID: 1})
+	s.Step(csync.EvAuthFetched{ConnID: 1, AuthGen: 1, Success: true, Token: tokA})
+	drainReady(s)
+
+	wID := s.Step(csync.EvRequest{
+		Type:    csync.RequestMutation,
+		UdfPath: mustPath(t, "m:complete"),
+		Args:    protocol.Object(nil),
+	})[0].(csync.EffRequestCreated).WaiterID
+	reqID := drainReady(s)[0].RequestID
+	tsFuture := protocol.Timestamp(50)
+	s.Step(csync.EvServerMessage{
+		ConnID:  1,
+		Message: protocol.MutationResponseMessage{RequestID: reqID, Success: true, Value: protocol.Int64(5), TS: &tsFuture},
+	})
+
+	// Drop and fail handshake auth -> StatusCompleted request sits behind authFence in outbox.
+	s.Step(csync.EvReadExited{ConnID: 1, Reason: "eof"})
+	s.Step(csync.EvWriteExited{ConnID: 1, Reason: "eof"})
+	s.Step(csync.EvBackoffFired{})
+	s.Step(csync.EvDialConnected{ConnID: 2})
+	s.Step(csync.EvAuthFetched{ConnID: 2, AuthGen: 2, Success: false, ErrType: "err"})
+	drainReady(s) // consume MQS{0->1}; fenced StatusCompleted mutation remains behind authFence.
+
+	// Server delivers Transition(TS=50) that finalizes wID while fenced.
+	effTR := s.Step(csync.EvServerMessage{ConnID: 2, Message: mkTransition(0, 0, 0, 1, 0, 50)})
+	var completed bool
+	for _, e := range effTR {
+		if x, ok := e.(csync.EffNotifyRequest); ok && x.WaiterID == wID && x.Outcome.Kind == csync.FailNone {
+			completed = true
+		}
+	}
+	if !completed {
+		t.Fatalf("expected StatusCompleted waiter %d finalized by Transition, got %#v", wID, effTR)
+	}
+
+	// Switch to tokB -> outbox must NOT retain the finalized frame behind the fence!
+	s.Step(csync.EvSetAuthStatic{Token: tokB})
+	for _, fr := range drainReady(s) {
+		if fr.Kind == csync.FrameRequest {
+			t.Fatalf("M3: finalized mutation remained in outbox and leaked under tokB: %#v", fr)
+		}
+	}
+}
+
+func TestOnlineMutationStaticAuthErrorLimitM2(t *testing.T) {
+	tok := mustUserTok(t, "jwt-bad")
+	s := newTestSession(t, csync.SourceStatic, tok)
+	s.Step(csync.EvDialConnected{ConnID: 1})
+	drainReady(s)
+
+	// Accumulate StaticAuthErrorLimit - 1 errors across reconnects (still below limit=3).
+	for attempt := 0; attempt < 2; attempt++ {
+		s.Step(csync.EvServerMessage{ConnID: uint64(attempt + 1), Message: protocol.AuthErrorMessage{Error: "bad"}})
+		s.Step(csync.EvReadExited{ConnID: uint64(attempt + 1), Reason: "eof"})
+		s.Step(csync.EvWriteExited{ConnID: uint64(attempt + 1), Reason: "eof"})
+		s.Step(csync.EvBackoffFired{})
+		s.Step(csync.EvDialConnected{ConnID: uint64(attempt + 2)})
+		drainReady(s)
+	}
+
+	// Admit two online mutations on conn 3 before Transition clears consecutiveAuthErrors:
+	// pop the first (EverAttempted=true), leave the second unpopped (!EverAttempted).
+	wSent := s.Step(csync.EvRequest{
+		Type:       csync.RequestMutation,
+		UdfPath:    mustPath(t, "devices:rename"),
+		Args:       protocol.Object(nil),
+		OnlineOnly: true,
+	})[0].(csync.EffRequestCreated).WaiterID
+	drainReady(s)
+	wUnsent := s.Step(csync.EvRequest{
+		Type:       csync.RequestMutation,
+		UdfPath:    mustPath(t, "devices:rename"),
+		Args:       protocol.Object(nil),
+		OnlineOnly: true,
+	})[0].(csync.EffRequestCreated).WaiterID
+
+	effAuthErr := s.Step(csync.EvServerMessage{ConnID: 3, Message: protocol.AuthErrorMessage{Error: "bad"}})
+	got := make(map[uint64]csync.RequestFailureKind)
+	for _, e := range effAuthErr {
+		if x, ok := e.(csync.EffNotifyRequest); ok {
+			got[x.WaiterID] = x.Outcome.Kind
+		}
+	}
+	if got[wSent] != csync.FailUnknown {
+		t.Fatalf("M2: EverAttempted online mutation got %v, want FailUnknown", got[wSent])
+	}
+	if got[wUnsent] != csync.FailUnavailable {
+		t.Fatalf("M2: unattempted online mutation got %v, want FailUnavailable", got[wUnsent])
 	}
 }

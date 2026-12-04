@@ -337,10 +337,16 @@ func (c *Client) MutationWithTS(ctx context.Context, name string, args Args) (Mu
 }
 
 // MutationOnline executes a Convex mutation only if the Client is currently connected and
-// authenticated inside the session loop; otherwise it returns ErrUnavailable immediately without
-// queueing. Once admitted, connection loss, ctx cancellation, or client shutdown returns ErrUnknown,
-// and the mutation may still commit on the server (including via replay on reconnect with the same
-// SessionID and RequestID).
+// authenticated inside the session loop. Outcomes are:
+//   - MutationResult{Value, TS}, nil when the mutation commits (including if MutationResponse
+//     succeeded before a disconnect/Close while reactive subscriptions catch up to TS on reconnect).
+//   - Function/application or auth-change errors (*FunctionError, *ConvexError, *AuthChangedError).
+//   - ErrUnavailable when rejected at admission or disconnected before transport handoff (never sent).
+//   - ErrUnknown when disconnected or Client.Close runs after transport handoff without a
+//     MutationResponse, or when ctx cancels after admission (may still commit via reconnect replay
+//     with the same SessionID and RequestID unless authEpoch changes).
+//   - ErrClientClosed when closed before admission or before transport handoff.
+//   - ctx.Err() if ctx was already canceled before admission.
 func (c *Client) MutationOnline(ctx context.Context, name string, args Args) (MutationResult, error) {
 	v, ts, err := c.executeRequest(ctx, csync.RequestMutation, name, args, true)
 	if err != nil {

@@ -3,6 +3,8 @@ package sync_test
 import (
 	"fmt"
 	"math/rand/v2"
+	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -11,12 +13,19 @@ import (
 	csync "github.com/celados/convex-go/internal/sync"
 )
 
-// TestSessionReducerProperties executes 300 seeded random operation sequences x 300 steps
-// over the pure Session reducer, checking protocol contiguity, N2 BeforeSend/everAttempted,
-// N3 syncBarrier identity isolation, exact wire token identity matching, monotonic
-// maxObservedTS, and Action at-most-once invariants.
+// TestSessionReducerProperties executes seeded random operation sequences x 300 steps
+// (default 2000 seeds, overridable via CONVEX_PROP_SEEDS) over the pure Session reducer, checking
+// protocol contiguity, N2 BeforeSend/everAttempted, N3 syncBarrier identity isolation, exact wire
+// token identity matching, monotonic maxObservedTS, H1/M3 fence isolation, and Action at-most-once.
 func TestSessionReducerProperties(t *testing.T) {
-	const seeds = 300
+	seeds := uint64(2000)
+	if raw := os.Getenv("CONVEX_PROP_SEEDS"); raw != "" {
+		n, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil || n == 0 {
+			t.Fatalf("invalid CONVEX_PROP_SEEDS=%q: %v", raw, err)
+		}
+		seeds = n
+	}
 	const stepsPerSeed = 300
 
 	for seed := uint64(1); seed <= seeds; seed++ {
@@ -274,6 +283,7 @@ func runPropertyTrace(t *testing.T, seed uint64, steps int) {
 				case 1:
 					processEffects(s.Step(csync.EvDialTimeout{ConnID: s.ConnID()}))
 				default:
+					clear(pendingServerResps)
 					serverRemoteVer = protocol.StateVersion{}
 					processEffects(s.Step(csync.EvDialConnected{ConnID: s.ConnID()}))
 				}
