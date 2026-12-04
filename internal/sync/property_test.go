@@ -59,6 +59,8 @@ func runPropertyTrace(t *testing.T, seed uint64, steps int) {
 	var (
 		activeSubs          []uint64
 		liveWaiters         = make(map[uint64]bool)
+		onlineWaiters       = make(map[uint64]bool)
+		removedWaiters      = make(map[uint64]bool)
 		waiterOriginEpoch   = make(map[uint64]uint64)
 		epochBoundToken     = make(map[uint64]protocol.AuthToken)
 		waiterEverAttempted = make(map[uint64]bool)
@@ -110,10 +112,22 @@ func runPropertyTrace(t *testing.T, seed uint64, steps int) {
 					t.Fatalf("seed %d: query notification leaked before replayed QuerySet took effect (H4)", seed)
 				}
 			case csync.EffNotifyRequest:
-				if x.Outcome.Kind == csync.FailAuthChangedBeforeSend {
-					if waiterEverAttempted[x.WaiterID] {
-						t.Fatalf("seed %d: waiter %d had EverAttempted=true yet received FailAuthChangedBeforeSend (N2)", seed, x.WaiterID)
+				if x.Outcome.Kind == csync.FailUnavailable || x.Outcome.Kind == csync.FailUnknown {
+					if !onlineWaiters[x.WaiterID] {
+						t.Fatalf("seed %d: non-online waiter %d received online-only failure %v", seed, x.WaiterID, x.Outcome.Kind)
 					}
+				}
+				if x.Outcome.Kind == csync.FailUnavailable && waiterEverAttempted[x.WaiterID] {
+					t.Fatalf("seed %d: online waiter %d had EverAttempted=true yet received FailUnavailable", seed, x.WaiterID)
+				}
+				if x.Outcome.Kind == csync.FailUnknown && !waiterEverAttempted[x.WaiterID] {
+					t.Fatalf("seed %d: online waiter %d had EverAttempted=false yet received FailUnknown", seed, x.WaiterID)
+				}
+				if x.Outcome.Kind == csync.FailAuthChangedBeforeSend || x.Outcome.Kind == csync.FailUnavailable {
+					if waiterEverAttempted[x.WaiterID] {
+						t.Fatalf("seed %d: waiter %d had EverAttempted=true yet received %v (N2)", seed, x.WaiterID, x.Outcome.Kind)
+					}
+					removedWaiters[x.WaiterID] = true
 					if rid, ok := waiterToReqID[x.WaiterID]; ok {
 						abortedBeforeSend[rid] = true
 					}
@@ -165,10 +179,10 @@ func runPropertyTrace(t *testing.T, seed uint64, steps int) {
 						}
 					}
 				case protocol.MutationMessage:
-					if abortedBeforeSend[msg.RequestID] {
-						t.Fatalf("seed %d step %d: aborted-BeforeSend Mutation %d hit wire (N2)!", seed, step, msg.RequestID)
+					if removedWaiters[entry.WaiterID] || abortedBeforeSend[msg.RequestID] {
+						t.Fatalf("seed %d step %d: aborted/removed Mutation (waiter %d req %d) hit wire!", seed, step, entry.WaiterID, msg.RequestID)
 					}
-					if s.AuthResolution() == csync.AuthRetrying && !waiterEverAttempted[entry.WaiterID] {
+					if s.AuthResolution() == csync.AuthRetrying && entry.AuthEpoch == s.AuthEpoch() && !waiterEverAttempted[entry.WaiterID] {
 						t.Fatalf("seed %d step %d: Mutation %d slipped through AuthRetrying fence anonymously (N4)!", seed, step, msg.RequestID)
 					}
 					wantTok, bound := epochBoundToken[waiterOriginEpoch[entry.WaiterID]]
@@ -183,10 +197,10 @@ func runPropertyTrace(t *testing.T, seed uint64, steps int) {
 					reqIDToWaiter[msg.RequestID] = entry.WaiterID
 					pendingServerResps[msg.RequestID] = csync.RequestMutation
 				case protocol.ActionMessage:
-					if abortedBeforeSend[msg.RequestID] {
-						t.Fatalf("seed %d step %d: aborted-BeforeSend Action %d hit wire (N2)!", seed, step, msg.RequestID)
+					if removedWaiters[entry.WaiterID] || abortedBeforeSend[msg.RequestID] {
+						t.Fatalf("seed %d step %d: aborted/removed Action (waiter %d req %d) hit wire!", seed, step, entry.WaiterID, msg.RequestID)
 					}
-					if s.AuthResolution() == csync.AuthRetrying {
+					if s.AuthResolution() == csync.AuthRetrying && entry.AuthEpoch == s.AuthEpoch() {
 						t.Fatalf("seed %d step %d: Action %d slipped through AuthRetrying fence anonymously (N4)!", seed, step, msg.RequestID)
 					}
 					wantTok, bound := epochBoundToken[waiterOriginEpoch[entry.WaiterID]]
@@ -208,7 +222,7 @@ func runPropertyTrace(t *testing.T, seed uint64, steps int) {
 			}
 		}
 
-		op := rng.IntN(14)
+		op := rng.IntN(15)
 		switch op {
 		case 0, 1: // Subscribe
 			p := pathPool[rng.IntN(len(pathPool))]
@@ -244,6 +258,9 @@ func runPropertyTrace(t *testing.T, seed uint64, steps int) {
 			if len(liveWaiters) > 0 {
 				for wid := range liveWaiters {
 					delete(liveWaiters, wid)
+					if !waiterEverAttempted[wid] {
+						removedWaiters[wid] = true
+					}
 					processEffects(s.Step(csync.EvCancelWaiter{WaiterID: wid}))
 					break
 				}
@@ -367,6 +384,29 @@ func runPropertyTrace(t *testing.T, seed uint64, steps int) {
 			}
 		case 13: // BackoffResetFired
 			processEffects(s.Step(csync.EvBackoffResetFired{ConnID: s.ConnID()}))
+		case 14: // OnlineOnly Mutation
+			canAdmit := s.CanAdmitOnlineRequest()
+			curEpoch := s.AuthEpoch()
+			eff := s.Step(csync.EvRequest{Type: csync.RequestMutation, UdfPath: mustPath(t, "fn:online"), Args: protocol.Object(nil), OnlineOnly: true})
+			if !canAdmit {
+				if len(eff) != 1 || eff[0] != (csync.EffRequestRejected{Kind: csync.FailUnavailable}) {
+					t.Fatalf("seed %d step %d: !CanAdmitOnlineRequest yet EffRequestRejected not returned: %#v", seed, step, eff)
+				}
+			} else {
+				created := false
+				for _, e := range eff {
+					if cr, ok := e.(csync.EffRequestCreated); ok {
+						created = true
+						onlineWaiters[cr.WaiterID] = true
+						waiterOriginEpoch[cr.WaiterID] = curEpoch
+						liveWaiters[cr.WaiterID] = true
+					}
+				}
+				if !created {
+					t.Fatalf("seed %d step %d: CanAdmitOnlineRequest yet no EffRequestCreated: %#v", seed, step, eff)
+				}
+			}
+			processEffects(eff)
 		}
 
 		// Monotonic MaxObservedTimestamp invariant

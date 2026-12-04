@@ -171,6 +171,7 @@ type mailbox[T any] struct {
   - Returns `(FunctionResult{}, err)` ONLY on `ctx.Err()`, `ErrSubscriptionClosed`, or `ErrClientClosed`.
 - **`Query(ctx, name, args)`**: Calls `Subscribe` + `defer sub.Close()`, awaits one `sub.Next(ctx)`, and returns `res.Unwrap()`.
 - **`Mutation(ctx, ...)` & `Action(ctx, ...)`**: Synchronous `UdfPath` + `Args` validation; registers `replyCh` (cap 1) in `loop`; if `ctx.Done()` fires before reply, sends `cmdCancelWaiter{requestID}` (guarded by `<-c.loopDone`) which removes the waiter and physically purges the request iff `!everAttempted` and still inside `outbox`.
+- **`MutationOnline(ctx, ...)`**: Performs atomic admission inside `loop` (`CanAdmitOnlineRequest()`: `PhaseConnected && AuthResolved && PublicAuthAuthenticated && !rotatingSession`). If unadmitted, returns `ErrUnavailable` immediately without queueing. Once admitted, any connection loss (`enterDraining`) notifies the caller with `ErrUnknown` (`!everAttempted` fails safely with `ErrUnavailable` and never hits the wire; `everAttempted` returns `ErrUnknown` while remaining tracked in `Session` to replay on reconnect with the same `SessionID` and `RequestID` unless `authEpoch` changes), and `ctx.Done()` or `Close()` after send likewise returns `ErrUnknown` (documented as conservative: the mutation may still commit on the server).
 - **`Client.Close()`**: Idempotent (`sync.Once`), cancels `rootCtx`, waits `<-c.loopDone`, then calls `c.internalWG.Wait()`, returning `nil`. Guarantees zero leaked internal goroutines.
 
 ## 6. Inactivity Heartbeat, Timeouts & Exponential Backoff
@@ -193,6 +194,7 @@ func (c *Client) Reconnect(ctx context.Context) error
 func (c *Client) Query(ctx context.Context, name string, args Args) (Value, error)
 func (c *Client) Mutation(ctx context.Context, name string, args Args) (Value, error)
 func (c *Client) MutationWithTS(ctx context.Context, name string, args Args) (MutationResult, error)
+func (c *Client) MutationOnline(ctx context.Context, name string, args Args) (MutationResult, error)
 func (c *Client) Action(ctx context.Context, name string, args Args) (Value, error)
 
 // Reactive subscriptions

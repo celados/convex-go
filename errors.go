@@ -8,6 +8,13 @@ import (
 var (
 	// ErrClientClosed is returned when operations observe a closed Client.
 	ErrClientClosed = errors.New("convex: client closed")
+	// ErrUnavailable is returned by MutationOnline when the session is not connected and authenticated
+	// and therefore did not admit or send the mutation.
+	ErrUnavailable = errors.New("convex: session unavailable for online mutation")
+	// ErrUnknown is returned by MutationOnline when the connection is lost, ctx is canceled, or the
+	// client closes after admission; the mutation may still commit on the server (including via
+	// reconnect replay using the same SessionID and RequestID).
+	ErrUnknown = errors.New("convex: online mutation outcome unknown")
 	// ErrSubscriptionClosed is returned by Next after Close is called on a subscription or watch.
 	ErrSubscriptionClosed = errors.New("convex: subscription closed")
 	// ErrInvalidConfig is returned by NewClient or option constructors for invalid configuration.

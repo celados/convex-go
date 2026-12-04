@@ -48,6 +48,8 @@ const (
 	FailAuthChangedBeforeSend
 	FailAuthFailed
 	FailClientClosed
+	FailUnavailable
+	FailUnknown
 )
 
 // RequestOutcome carries the completed outcome of a Mutation or Action.
@@ -85,6 +87,7 @@ type Request struct {
 	UdfPath           protocol.UdfPath
 	Args              protocol.Value
 	AuthEpoch         uint64
+	OnlineOnly        bool
 	// EverAttempted is sticky across reconnects (N2): once handed to writePump over
 	// unbuffered writeCh, it becomes true and is NEVER reset.
 	EverAttempted bool
@@ -318,17 +321,19 @@ func (c *Core) prepareRequest(
 	udfPath protocol.UdfPath,
 	args protocol.Value,
 	authEpoch uint64,
+	onlineOnly bool,
 ) *Request {
 	waiterID := c.nextWaiterID
 	c.nextWaiterID++
 
 	req := &Request{
-		WaiterID:  waiterID,
-		Type:      reqType,
-		Status:    StatusRequested,
-		UdfPath:   udfPath,
-		Args:      args,
-		AuthEpoch: authEpoch,
+		WaiterID:   waiterID,
+		Type:       reqType,
+		Status:     StatusRequested,
+		UdfPath:    udfPath,
+		Args:       args,
+		AuthEpoch:  authEpoch,
+		OnlineOnly: onlineOnly,
 	}
 	if !c.rotatingSession && c.nextRequestID < MaxRequestIDBeforeRotation {
 		req.RequestID = c.nextRequestID

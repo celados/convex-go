@@ -1543,3 +1543,379 @@ func TestSynctestRefreshAuthInBandPreservesCacheAndInFlight(t *testing.T) {
 		}
 	})
 }
+
+func TestSynctestMutationOnlineAdmissionRejection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		tok, _ := UserToken("jwt-user")
+		var failFetch atomic.Bool
+
+		// Hold dial attempt 1 open initially so client sits in PhaseDialing (StateConnecting).
+		dialGate := make(chan struct{})
+		dialer := testutil.NewMockDialer(func(_ int, _ context.Context, cfg transport.DialConfig) (*testutil.MockConn, string, error) {
+			<-dialGate
+			return testutil.NewMockConn(cfg), "", nil
+		})
+		c, err := NewClient(
+			"https://example.convex.cloud",
+			synctestClientOpts(
+				dialer,
+				WithAuthFetcher(func(_ context.Context, _ bool) (AuthToken, error) {
+					if failFetch.Load() {
+						return AuthToken{}, errors.New("fetcher down")
+					}
+					return tok, nil
+				}),
+			)...,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close() }()
+		synctest.Wait()
+
+		// 1. Offline / PhaseDialing -> ErrUnavailable immediately, never queued.
+		if _, err := c.MutationOnline(ctx, "devices:rename", Args{"step": MustString("dialing")}); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("during dialing: err=%v, want ErrUnavailable", err)
+		}
+
+		// Connect while fetcher fails -> PhaseConnected + AuthStateFailed (AuthRetrying) -> ErrUnavailable.
+		failFetch.Store(true)
+		close(dialGate)
+		conn1, err := dialer.WaitDialed(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if _, err := c.MutationOnline(ctx, "devices:rename", Args{"step": MustString("auth_failed")}); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("during auth failed: err=%v, want ErrUnavailable", err)
+		}
+
+		// Recover auth -> Connected + AuthStateAuthenticated -> succeeds.
+		failFetch.Store(false)
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		if _, err := conn1.WaitSentAtLeast(ctx, 2); err != nil {
+			t.Fatal(err)
+		}
+
+		mutResCh := make(chan MutationResult, 1)
+		mutErrCh := make(chan error, 1)
+		go func() {
+			mr, mErr := c.MutationOnline(ctx, "devices:rename", Args{"step": MustString("connected")})
+			mutResCh <- mr
+			mutErrCh <- mErr
+		}()
+		sent, err := conn1.WaitSentAtLeast(ctx, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reqID := sent[2].(protocol.MutationMessage).RequestID
+		ts := protocol.Timestamp(7)
+		okVal, _ := protocol.NewString("ok")
+		conn1.SendServerMessage(protocol.MutationResponseMessage{
+			RequestID: reqID,
+			Success:   true,
+			Value:     okVal,
+			TS:        &ts,
+		})
+		conn1.SendServerMessage(protocol.TransitionMessage{
+			StartVersion: protocol.StateVersion{},
+			EndVersion:   protocol.StateVersion{QuerySet: 1, Identity: 1, TS: 7},
+		})
+		synctest.Wait()
+		if mErr := <-mutErrCh; mErr != nil {
+			t.Fatalf("authenticated connected MutationOnline failed: %v", mErr)
+		}
+		if mr := <-mutResCh; mr.TS != 7 || !mr.Value.Equal(MustString("ok")) {
+			t.Fatalf("mr=%+v, want Value=ok TS=7", mr)
+		}
+
+		// Switch to ClearAuth (AuthStateNone while Connected) -> ErrUnavailable.
+		if err := c.ClearAuth(ctx); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if _, err := c.MutationOnline(ctx, "devices:rename", Args{"step": MustString("anon")}); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("during AuthStateNone: err=%v, want ErrUnavailable", err)
+		}
+
+		// Call SetAuthFetcher while fetcher blocks -> AuthResolving (fenceActive, before authenticated) -> ErrUnavailable!
+		fetchGate := make(chan struct{})
+		if err := c.SetAuthFetcher(ctx, func(_ context.Context, _ bool) (AuthToken, error) {
+			<-fetchGate
+			return tok, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if _, err := c.MutationOnline(ctx, "devices:rename", Args{"step": MustString("auth_resolving")}); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("during AuthResolving fence: err=%v, want ErrUnavailable", err)
+		}
+
+		// Finish resolving -> confirm none of the rejected calls ever touched the wire!
+		close(fetchGate)
+		synctest.Wait()
+		for _, m := range conn1.SentMessages() {
+			if mm, ok := m.(protocol.MutationMessage); ok && mm.RequestID != reqID {
+				t.Fatalf("rejected MutationOnline leaked onto the wire: %#v", mm)
+			}
+		}
+	})
+}
+
+func TestSynctestMutationOnlineUnknownThenReplayLandsOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		tok, _ := UserToken("jwt-user")
+		dialer := testutil.NewMockDialer(nil)
+		c, err := NewClient(
+			"https://example.convex.cloud",
+			synctestClientOpts(
+				dialer,
+				WithAuth(tok),
+				WithBackoff(50*time.Millisecond, time.Second),
+			)...,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close() }()
+
+		conn1, err := dialer.WaitDialed(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn1.WaitSentAtLeast(ctx, 2); err != nil {
+			t.Fatal(err)
+		}
+		conn1.SendServerMessage(protocol.TransitionMessage{
+			StartVersion: protocol.StateVersion{},
+			EndVersion:   protocol.StateVersion{QuerySet: 1, Identity: 1, TS: 1},
+		})
+		synctest.Wait()
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, mErr := c.MutationOnline(ctx, "devices:rename", Args{"name": MustString("first")})
+			errCh <- mErr
+		}()
+		sent1, err := conn1.WaitSentAtLeast(ctx, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origMut, ok := sent1[2].(protocol.MutationMessage)
+		if !ok {
+			t.Fatalf("expected MutationMessage at frame[2], got %#v", sent1[2])
+		}
+		origSessID := conn1.Cfg.SessionID
+
+		// Drop conn1 before server responds -> caller receives ErrUnknown immediately.
+		conn1.FailRead(errors.New("ws drop"))
+		synctest.Wait()
+		if mErr := <-errCh; !errors.Is(mErr, ErrUnknown) {
+			t.Fatalf("connection drop after send: err=%v, want ErrUnknown", mErr)
+		}
+
+		// Reconnect -> Mutation stays in Session and replays with IDENTICAL SessionID & RequestID.
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+		conn2, err := dialer.WaitDialed(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if conn2.Cfg.SessionID != origSessID {
+			t.Fatalf("SessionID changed across replay: got %q, want %q", conn2.Cfg.SessionID, origSessID)
+		}
+		sent2, err := conn2.WaitSentAtLeast(ctx, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replayedMut, ok := sent2[2].(protocol.MutationMessage)
+		if !ok || replayedMut.RequestID != origMut.RequestID || replayedMut.UdfPath != origMut.UdfPath {
+			t.Fatalf("expected replayed Mutation reqID=%d, got %#v", origMut.RequestID, sent2)
+		}
+
+		// Server executes/dedupes replay and replies -> subsequent online mutation gets next RequestID and succeeds.
+		tsCommit := protocol.Timestamp(12)
+		conn2.SendServerMessage(protocol.MutationResponseMessage{
+			RequestID: origMut.RequestID,
+			Success:   true,
+			Value:     protocol.Bool(true),
+			TS:        &tsCommit,
+		})
+		conn2.SendServerMessage(protocol.TransitionMessage{
+			StartVersion: protocol.StateVersion{},
+			EndVersion:   protocol.StateVersion{QuerySet: 1, Identity: 1, TS: 12},
+		})
+		synctest.Wait()
+
+		res2Ch := make(chan MutationResult, 1)
+		err2Ch := make(chan error, 1)
+		go func() {
+			mr, mErr := c.MutationOnline(ctx, "devices:rename", Args{"name": MustString("second")})
+			res2Ch <- mr
+			err2Ch <- mErr
+		}()
+		sentAfter, err := conn2.WaitSentAtLeast(ctx, 4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nextMut := sentAfter[3].(protocol.MutationMessage)
+		if nextMut.RequestID != origMut.RequestID+1 {
+			t.Fatalf("second mutation RequestID=%d, want %d", nextMut.RequestID, origMut.RequestID+1)
+		}
+		tsNext := protocol.Timestamp(13)
+		conn2.SendServerMessage(protocol.MutationResponseMessage{
+			RequestID: nextMut.RequestID,
+			Success:   true,
+			Value:     protocol.Int64(2),
+			TS:        &tsNext,
+		})
+		conn2.SendServerMessage(protocol.TransitionMessage{
+			StartVersion: protocol.StateVersion{QuerySet: 1, Identity: 1, TS: 12},
+			EndVersion:   protocol.StateVersion{QuerySet: 1, Identity: 1, TS: 13},
+		})
+		synctest.Wait()
+		if mErr := <-err2Ch; mErr != nil {
+			t.Fatalf("follow-up MutationOnline failed: %v", mErr)
+		}
+		if mr := <-res2Ch; mr.TS != 13 || !mr.Value.Equal(Int64(2)) {
+			t.Fatalf("mr=%+v, want Value=2 TS=13", mr)
+		}
+	})
+}
+
+func TestSynctestMutationOnlineCtxCancelThenReplayLandsOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		tok, _ := UserToken("jwt-user")
+		dialer := testutil.NewMockDialer(nil)
+		c, err := NewClient(
+			"https://example.convex.cloud",
+			synctestClientOpts(
+				dialer,
+				WithAuth(tok),
+				WithBackoff(50*time.Millisecond, time.Second),
+			)...,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close() }()
+
+		conn1, err := dialer.WaitDialed(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn1.WaitSentAtLeast(ctx, 2); err != nil {
+			t.Fatal(err)
+		}
+		conn1.SendServerMessage(protocol.TransitionMessage{
+			StartVersion: protocol.StateVersion{},
+			EndVersion:   protocol.StateVersion{QuerySet: 1, Identity: 1, TS: 1},
+		})
+		synctest.Wait()
+
+		reqCtx, cancelReq := context.WithCancel(ctx)
+		errCh := make(chan error, 1)
+		go func() {
+			_, mErr := c.MutationOnline(reqCtx, "devices:rename", Args{"name": MustString("canceled")})
+			errCh <- mErr
+		}()
+		sent1, err := conn1.WaitSentAtLeast(ctx, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origMut := sent1[2].(protocol.MutationMessage)
+		origSessID := conn1.Cfg.SessionID
+
+		// Cancel caller ctx after Mutation hits wire -> returns ErrUnknown.
+		cancelReq()
+		synctest.Wait()
+		if mErr := <-errCh; !errors.Is(mErr, ErrUnknown) {
+			t.Fatalf("ctx cancel after send: err=%v, want ErrUnknown", mErr)
+		}
+
+		// Subsequent connection drop still replays the in-flight mutation with same SessionID & RequestID.
+		conn1.FailRead(errors.New("drop after cancel"))
+		synctest.Wait()
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+		conn2, err := dialer.WaitDialed(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if conn2.Cfg.SessionID != origSessID {
+			t.Fatalf("SessionID changed after ctx cancel + drop: got %q, want %q", conn2.Cfg.SessionID, origSessID)
+		}
+		sent2, err := conn2.WaitSentAtLeast(ctx, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replayedMut, ok := sent2[2].(protocol.MutationMessage)
+		if !ok || replayedMut.RequestID != origMut.RequestID {
+			t.Fatalf("expected replay of RequestID=%d after ctx cancel + reconnect, got %#v", origMut.RequestID, sent2)
+		}
+
+		tsCommit := protocol.Timestamp(20)
+		conn2.SendServerMessage(protocol.MutationResponseMessage{
+			RequestID: origMut.RequestID,
+			Success:   true,
+			Value:     protocol.Bool(true),
+			TS:        &tsCommit,
+		})
+		conn2.SendServerMessage(protocol.TransitionMessage{
+			StartVersion: protocol.StateVersion{},
+			EndVersion:   protocol.StateVersion{QuerySet: 1, Identity: 1, TS: 20},
+		})
+		synctest.Wait()
+	})
+}
+
+func TestSynctestMutationOnlineCloseAfterSendReturnsUnknown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		tok, _ := UserToken("jwt-user")
+		dialer := testutil.NewMockDialer(nil)
+		c, err := NewClient(
+			"https://example.convex.cloud",
+			synctestClientOpts(dialer, WithAuth(tok))...,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		conn1, err := dialer.WaitDialed(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn1.WaitSentAtLeast(ctx, 2); err != nil {
+			t.Fatal(err)
+		}
+		conn1.SendServerMessage(protocol.TransitionMessage{
+			StartVersion: protocol.StateVersion{},
+			EndVersion:   protocol.StateVersion{QuerySet: 1, Identity: 1, TS: 1},
+		})
+		synctest.Wait()
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, mErr := c.MutationOnline(ctx, "devices:rename", Args{"name": MustString("closing")})
+			errCh <- mErr
+		}()
+		if _, err := conn1.WaitSentAtLeast(ctx, 3); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if mErr := <-errCh; !errors.Is(mErr, ErrUnknown) {
+			t.Fatalf("Close after send: err=%v, want ErrUnknown", mErr)
+		}
+		if _, err := c.MutationOnline(ctx, "devices:rename", nil); !errors.Is(err, ErrClientClosed) {
+			t.Fatalf("MutationOnline on closed client: err=%v, want ErrClientClosed", err)
+		}
+	})
+}
