@@ -60,6 +60,7 @@ func (e *AuthChangedError) Unwrap() error {
 type FunctionResult struct {
 	value Value
 	err   error
+	ts    uint64
 }
 
 // NewValueResult constructs a successful FunctionResult.
@@ -73,6 +74,16 @@ func NewErrorResult(err error) FunctionResult {
 		panic("convex: NewErrorResult requires non-nil error")
 	}
 	return FunctionResult{err: err}
+}
+
+func (r FunctionResult) withTS(ts uint64) FunctionResult {
+	r.ts = ts
+	return r
+}
+
+// TS returns the Convex logical timestamp at which this query result was observed.
+func (r FunctionResult) TS() uint64 {
+	return r.ts
 }
 
 // IsOK reports whether the function returned a value rather than a function error.

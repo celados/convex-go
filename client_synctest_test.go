@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1166,6 +1167,379 @@ func TestSyncHandshakeAuthFailureKeepsMutationFencedAndBackoffIndependentR5R6(t 
 		}
 		if v := <-mutResCh; !v.Equal(Int64(88)) {
 			t.Fatalf("mutA=%v, want 88", v)
+		}
+	})
+}
+
+func TestWithHTTPClientOptionAndValidation(t *testing.T) {
+	if _, err := NewClient("https://example.convex.cloud", WithHTTPClient(nil)); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("WithHTTPClient(nil) err=%v, want ErrInvalidConfig", err)
+	}
+	hc := &http.Client{Timeout: 5 * time.Second}
+	cfg := defaultClientConfig()
+	if err := WithHTTPClient(hc)(&cfg); err != nil {
+		t.Fatalf("WithHTTPClient valid returned err: %v", err)
+	}
+	wd, ok := cfg.dialer.(transport.WebSocketDialer)
+	if !ok || wd.HTTPClient != hc {
+		t.Fatalf("dialer=%#v, want WebSocketDialer with custom HTTPClient", cfg.dialer)
+	}
+}
+
+func TestSynctestTSAccessorsOnSubscribeCacheWatchAllAndMutation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		dialer := testutil.NewMockDialer(nil)
+		c, err := NewClient("https://example.convex.cloud", synctestClientOpts(dialer)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close() }()
+
+		conn1, err := dialer.WaitDialed(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub1, err := c.Subscribe(ctx, "devices:list", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = sub1.Close() }()
+		watchAll, err := c.WatchAll(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = watchAll.Close() }()
+		synctest.Wait()
+
+		conn1.SendServerMessage(protocol.TransitionMessage{
+			StartVersion: protocol.StateVersion{},
+			EndVersion:   protocol.StateVersion{QuerySet: 2, TS: 100},
+			Modifications: []protocol.StateModification{
+				{Kind: protocol.StateModQueryUpdated, QueryID: 0, Value: protocol.Int64(1)},
+			},
+		})
+		res1, err := sub1.Next(ctx)
+		if err != nil || res1.TS() != 100 || !res1.Value().Equal(Int64(1)) {
+			t.Fatalf("sub1=(val=%v ts=%d err=%v), want val=1 ts=100", res1.Value(), res1.TS(), err)
+		}
+		qr1, err := watchAll.Next(ctx)
+		if err != nil || qr1.TS() != 100 {
+			t.Fatalf("watchAll=(ts=%d err=%v), want ts=100", qr1.TS(), err)
+		}
+		if rSnap, ok := qr1.Get(sub1.ID()); !ok || rSnap.TS() != 100 {
+			t.Fatalf("watchAll entry=(%v, %v), want ts=100", rSnap, ok)
+		}
+
+		// Equal remains value/error equality even when TS differs.
+		if !res1.Equal(NewValueResult(Int64(1))) {
+			t.Fatal("FunctionResult.Equal must ignore TS metadata")
+		}
+
+		// Deduped Subscribe returns cached value with preserved TS=100.
+		sub2, err := c.Subscribe(ctx, "devices:list", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = sub2.Close() }()
+		res2, err := sub2.Next(ctx)
+		if err != nil || res2.TS() != 100 || !res2.Value().Equal(Int64(1)) {
+			t.Fatalf("sub2 cached=(val=%v ts=%d err=%v), want val=1 ts=100", res2.Value(), res2.TS(), err)
+		}
+
+		// MutationWithTS waits until remoteVersion.TS >= commitTS and surfaces commitTS alongside subscriber delivery.
+		mutResCh := make(chan MutationResult, 1)
+		mutErrCh := make(chan error, 1)
+		go func() {
+			mr, mErr := c.MutationWithTS(ctx, "devices:rename", nil)
+			mutResCh <- mr
+			mutErrCh <- mErr
+		}()
+		sent, err := conn1.WaitSentAtLeast(ctx, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mutReqID := sent[len(sent)-1].(protocol.MutationMessage).RequestID
+		commitTS := protocol.Timestamp(150)
+		conn1.SendServerMessage(protocol.MutationResponseMessage{
+			RequestID: mutReqID,
+			Success:   true,
+			Value:     protocol.Int64(2),
+			TS:        &commitTS,
+		})
+		conn1.SendServerMessage(protocol.TransitionMessage{
+			StartVersion: protocol.StateVersion{QuerySet: 2, TS: 100},
+			EndVersion:   protocol.StateVersion{QuerySet: 2, TS: 160},
+			Modifications: []protocol.StateModification{
+				{Kind: protocol.StateModQueryUpdated, QueryID: 0, Value: protocol.Int64(2)},
+			},
+		})
+		synctest.Wait()
+
+		if mErr := <-mutErrCh; mErr != nil {
+			t.Fatalf("MutationWithTS failed: %v", mErr)
+		}
+		mr := <-mutResCh
+		if mr.TS != 150 || !mr.Value.Equal(Int64(2)) {
+			t.Fatalf("MutationResult=%+v, want Value=2 TS=150", mr)
+		}
+		res1Updated, err := sub1.Next(ctx)
+		if err != nil || res1Updated.TS() < mr.TS {
+			t.Fatalf("sub update TS=%d < mutation settled TS=%d (err=%v)", res1Updated.TS(), mr.TS, err)
+		}
+	})
+}
+
+func TestSynctestReconnectSkipsBackoffAndReplaysMutation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		var dialTimes []time.Time
+		dialer := testutil.NewMockDialer(func(_ int, _ context.Context, cfg transport.DialConfig) (*testutil.MockConn, string, error) {
+			dialTimes = append(dialTimes, time.Now())
+			return testutil.NewMockConn(cfg), "", nil
+		})
+		tok, _ := UserToken("jwt-A")
+		c, err := NewClient(
+			"https://example.convex.cloud",
+			synctestClientOpts(dialer, WithAuth(tok), WithBackoff(5*time.Second, 10*time.Second))...,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close() }()
+
+		conn1, err := dialer.WaitDialed(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn1.WaitSentAtLeast(ctx, 2); err != nil {
+			t.Fatal(err)
+		}
+		conn1.SendServerMessage(protocol.TransitionMessage{
+			StartVersion: protocol.StateVersion{},
+			EndVersion:   protocol.StateVersion{QuerySet: 1, Identity: 1, TS: 1},
+		})
+		synctest.Wait()
+
+		mutResCh := make(chan MutationResult, 1)
+		mutErrCh := make(chan error, 1)
+		go func() {
+			mr, mErr := c.MutationWithTS(ctx, "devices:rename", nil)
+			mutResCh <- mr
+			mutErrCh <- mErr
+		}()
+		sent1, err := conn1.WaitSentAtLeast(ctx, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origReqID := sent1[2].(protocol.MutationMessage).RequestID
+
+		// Calling Reconnect() must immediately dial conn2 without sleeping for the 5s backoff and replay the mutation.
+		if err := c.Reconnect(ctx); err != nil {
+			t.Fatalf("Reconnect failed: %v", err)
+		}
+		conn2, err := dialer.WaitDialed(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !conn1.IsClosed() {
+			t.Fatal("expected conn1 closed after Reconnect")
+		}
+		if conn2.Cfg.LastCloseReason != "Reconnect" {
+			t.Fatalf("LastCloseReason=%q, want Reconnect", conn2.Cfg.LastCloseReason)
+		}
+		if !dialTimes[1].Equal(dialTimes[0]) {
+			t.Fatalf("Reconnect waited for backoff: delta=%v", dialTimes[1].Sub(dialTimes[0]))
+		}
+		sent2, err := conn2.WaitSentAtLeast(ctx, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replayed, ok := sent2[2].(protocol.MutationMessage)
+		if !ok || replayed.RequestID != origReqID {
+			t.Fatalf("expected replayed Mutation reqID=%d, got %#v", origReqID, sent2)
+		}
+
+		commitTS := protocol.Timestamp(20)
+		conn2.SendServerMessage(protocol.MutationResponseMessage{
+			RequestID: origReqID,
+			Success:   true,
+			Value:     protocol.Int64(99),
+			TS:        &commitTS,
+		})
+		conn2.SendServerMessage(protocol.TransitionMessage{
+			StartVersion: protocol.StateVersion{},
+			EndVersion:   protocol.StateVersion{QuerySet: 1, Identity: 1, TS: 20},
+		})
+		synctest.Wait()
+
+		if mErr := <-mutErrCh; mErr != nil {
+			t.Fatalf("replayed MutationWithTS failed: %v", mErr)
+		}
+		if mr := <-mutResCh; mr.TS != 20 || !mr.Value.Equal(Int64(99)) {
+			t.Fatalf("mr=%+v, want Value=99 TS=20", mr)
+		}
+	})
+}
+
+func TestSynctestRefreshAuthInBandPreservesCacheAndInFlight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		tok1, _ := UserToken("jwt-1")
+		tok2, _ := UserToken("jwt-2")
+
+		var calls atomic.Int32
+		var sawForce []bool
+		var mu sync.Mutex
+
+		dialer := testutil.NewMockDialer(nil)
+		c, err := NewClient(
+			"https://example.convex.cloud",
+			synctestClientOpts(
+				dialer,
+				WithAuthFetcher(func(_ context.Context, forceRefresh bool) (AuthToken, error) {
+					n := calls.Add(1)
+					mu.Lock()
+					sawForce = append(sawForce, forceRefresh)
+					mu.Unlock()
+					if n == 1 {
+						return tok1, nil
+					}
+					return tok2, nil
+				}),
+			)...,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close() }()
+
+		conn1, err := dialer.WaitDialed(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn1.WaitSentAtLeast(ctx, 2); err != nil {
+			t.Fatal(err)
+		}
+		conn1.SendServerMessage(protocol.TransitionMessage{
+			StartVersion: protocol.StateVersion{},
+			EndVersion:   protocol.StateVersion{QuerySet: 1, Identity: 1, TS: 1},
+		})
+		synctest.Wait()
+
+		sub1, err := c.Subscribe(ctx, "seat:watch", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = sub1.Close() }()
+		if _, err := conn1.WaitSentAtLeast(ctx, 3); err != nil {
+			t.Fatal(err)
+		}
+		conn1.SendServerMessage(protocol.TransitionMessage{
+			StartVersion: protocol.StateVersion{QuerySet: 1, Identity: 1, TS: 1},
+			EndVersion:   protocol.StateVersion{QuerySet: 2, Identity: 1, TS: 5},
+			Modifications: []protocol.StateModification{
+				{Kind: protocol.StateModQueryUpdated, QueryID: 0, Value: protocol.Int64(7)},
+			},
+		})
+		if _, err := sub1.Next(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Launch in-flight Mutation before RefreshAuth; it MUST complete normally without ErrAuthChanged!
+		mutResCh := make(chan MutationResult, 1)
+		mutErrCh := make(chan error, 1)
+		go func() {
+			mr, mErr := c.MutationWithTS(ctx, "devices:rename", nil)
+			mutResCh <- mr
+			mutErrCh <- mErr
+		}()
+		sent, err := conn1.WaitSentAtLeast(ctx, 4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mutReqID := sent[3].(protocol.MutationMessage).RequestID
+
+		if err := c.RefreshAuth(ctx); err != nil {
+			t.Fatalf("RefreshAuth failed: %v", err)
+		}
+		sentAfter, err := conn1.WaitSentAtLeast(ctx, 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		authFrame, ok := sentAfter[4].(protocol.AuthenticateMessage)
+		if !ok || authFrame.BaseVersion != 1 {
+			t.Fatalf("expected Authenticate{BaseVersion: 1} at frame[4], got %#v", sentAfter[4])
+		}
+
+		mu.Lock()
+		gotForce := append([]bool(nil), sawForce...)
+		mu.Unlock()
+		if len(gotForce) != 2 || gotForce[0] || !gotForce[1] {
+			t.Fatalf("expected fetcher calls [false, true], got %v", gotForce)
+		}
+		if len(dialer.Attempts()) != 1 {
+			t.Fatalf("RefreshAuth unexpectedly redialed (%d attempts)", len(dialer.Attempts()))
+		}
+
+		// Deduped subscribe while elevated identity barrier is pending must wait until Transition{Identity:2},
+		// send no extra ModifyQuerySet, and preserve the cached value across RefreshAuth.
+		subPending, err := c.Subscribe(ctx, "seat:watch", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = subPending.Close() }()
+		synctest.Wait()
+		if got := len(conn1.SentMessages()); got != 5 {
+			t.Fatalf("expected 5 sent messages (no ModifyQuerySet for subPending), got %d", got)
+		}
+
+		tsCommit := protocol.Timestamp(9)
+		conn1.SendServerMessage(protocol.MutationResponseMessage{
+			RequestID: mutReqID,
+			Success:   true,
+			Value:     protocol.Int64(11),
+			TS:        &tsCommit,
+		})
+		conn1.SendServerMessage(protocol.TransitionMessage{
+			StartVersion: protocol.StateVersion{QuerySet: 2, Identity: 1, TS: 5},
+			EndVersion:   protocol.StateVersion{QuerySet: 2, Identity: 2, TS: 9},
+		})
+		synctest.Wait()
+
+		resPending, err := subPending.Next(ctx)
+		if err != nil || resPending.TS() != 9 || !resPending.Value().Equal(Int64(7)) {
+			t.Fatalf("expected preserved cache(7, ts=9) on subPending after barrier, got val=%v ts=%d err=%v", resPending.Value(), resPending.TS(), err)
+		}
+
+		subAfter, err := c.Subscribe(ctx, "seat:watch", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = subAfter.Close() }()
+		synctest.Wait()
+		if got := len(conn1.SentMessages()); got != 5 {
+			t.Fatalf("expected 5 sent messages (no ModifyQuerySet for subAfter), got %d", got)
+		}
+		resAfter, err := subAfter.Next(ctx)
+		if err != nil || resAfter.TS() != 9 || !resAfter.Value().Equal(Int64(7)) {
+			t.Fatalf("expected cached(7, ts=9) on subAfter, got val=%v ts=%d err=%v", resAfter.Value(), resAfter.TS(), err)
+		}
+
+		sub1Ctx, sub1Cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+		defer sub1Cancel()
+		if dupRes, dupErr := sub1.Next(sub1Ctx); !errors.Is(dupErr, context.DeadlineExceeded) {
+			t.Fatalf("expected no duplicate delivery on sub1 for unchanged query across Transition{Identity:2}, got res=%+v err=%v", dupRes, dupErr)
+		}
+		if len(dialer.Attempts()) != 1 {
+			t.Fatalf("RefreshAuth unexpectedly redialed (%d attempts)", len(dialer.Attempts()))
+		}
+
+		if mErr := <-mutErrCh; mErr != nil {
+			t.Fatalf("in-flight mutation aborted across RefreshAuth: %v", mErr)
+		}
+		if mr := <-mutResCh; mr.TS != 9 || !mr.Value.Equal(Int64(11)) {
+			t.Fatalf("mr=%+v, want Value=11 TS=9", mr)
 		}
 	})
 }

@@ -148,6 +148,10 @@ type Session struct {
 	readActive  bool
 	writeActive bool
 
+	immediateReconnect   bool
+	inBandRefreshing     bool
+	forceNextAuthRefresh bool
+
 	authBackoff           backoff.Backoff
 	authRetryCount        int
 	consecutiveAuthErrors int
@@ -211,6 +215,8 @@ type EvClose struct{}
 
 type EvSetAuthStatic struct{ Token protocol.AuthToken }
 type EvSetAuthFetcher struct{}
+type EvRefreshAuth struct{}
+type EvReconnect struct{ Reason string }
 
 type EvSubscribe struct {
 	UdfPath protocol.UdfPath
@@ -241,6 +247,8 @@ func (EvBackoffResetFired) isEvent() {}
 func (EvClose) isEvent()             {}
 func (EvSetAuthStatic) isEvent()     {}
 func (EvSetAuthFetcher) isEvent()    {}
+func (EvRefreshAuth) isEvent()       {}
+func (EvReconnect) isEvent()         {}
 func (EvSubscribe) isEvent()         {}
 func (EvUnsubscribe) isEvent()       {}
 func (EvRequest) isEvent()           {}
@@ -279,9 +287,11 @@ type EffNotifyRequest struct {
 type EffNotifySubscriber struct {
 	SubscriberID uint64
 	Outcome      FunctionOutcome
+	TS           protocol.Timestamp
 }
 type EffNotifyWatchAll struct {
 	Snapshot map[uint64]FunctionOutcome
+	TS       protocol.Timestamp
 }
 type EffEmitConnectionState struct{ Event ConnectionEvent }
 type EffLog struct {
@@ -292,6 +302,7 @@ type EffLog struct {
 type EffSubscribeCreated struct {
 	SubscriberID uint64
 	Cached       *FunctionOutcome
+	CachedTS     protocol.Timestamp
 }
 type EffRequestCreated struct {
 	WaiterID uint64
@@ -394,13 +405,13 @@ func (s *Session) ConnectionState() ConnectionEvent {
 	}
 }
 
-// Snapshot returns the current consistent WatchAll snapshot when connected,
-// auth-resolved, and past any sync barrier.
-func (s *Session) Snapshot() (map[uint64]FunctionOutcome, bool) {
+// Snapshot returns the current consistent WatchAll snapshot and logical timestamp
+// when connected, auth-resolved, and past any sync barrier.
+func (s *Session) Snapshot() (map[uint64]FunctionOutcome, protocol.Timestamp, bool) {
 	if s.phase != PhaseConnected || s.authResolution != AuthResolved || !s.core.barrierSatisfied() {
-		return nil, false
+		return nil, 0, false
 	}
-	return s.core.buildSnapshot(s.authEpoch), true
+	return s.core.buildSnapshot(s.authEpoch), s.core.remoteVersion.TS, true
 }
 
 // NextReady returns the head frame ready for unbuffered writeCh handoff (never past authFence).
@@ -469,14 +480,17 @@ func (s *Session) Step(ev Event) []Effect {
 		eff = append(eff, EffArmTimer{Kind: TimerInactivity, ConnID: s.connID, Delay: s.cfg.InactivityTimeout})
 
 		if s.authSource == SourceStatic {
+			s.forceNextAuthRefresh = false
 			tok := s.desiredStatic.Clone()
 			eff = append(eff, s.replayAndEnterConnected(tok, AuthResolved)...)
 		} else {
+			forceRefresh := s.connectionCount > 0 || s.forceNextAuthRefresh
+			s.forceNextAuthRefresh = false
 			s.phase = PhaseHandshaking
 			s.authGen++
 			eff = append(eff,
 				EffArmTimer{Kind: TimerAuthFetch, ConnID: s.connID, Gen: s.authGen, Delay: s.cfg.AuthFetchTimeout},
-				EffStartAuthFetch{ConnID: s.connID, AuthGen: s.authGen, ForceRefresh: s.connectionCount > 0},
+				EffStartAuthFetch{ConnID: s.connID, AuthGen: s.authGen, ForceRefresh: forceRefresh},
 			)
 		}
 
@@ -550,19 +564,7 @@ func (s *Session) Step(ev Event) []Effect {
 		if s.phase != PhaseBackoff {
 			return nil
 		}
-		s.connID++
-		s.connectionCount++
-		s.phase = PhaseDialing
-		eff = append(eff,
-			EffArmTimer{Kind: TimerDial, ConnID: s.connID, Delay: s.cfg.DialTimeout},
-			EffStartDial{
-				ConnID:          s.connID,
-				SessionID:       s.sessionID,
-				ConnectionCount: s.connectionCount,
-				LastCloseReason: s.lastCloseReason,
-				MaxObservedTS:   s.core.MaxObservedTimestamp(),
-			},
-		)
+		eff = append(eff, s.startImmediateDial()...)
 
 	case EvBackoffResetFired:
 		if e.ConnID != s.connID || s.phase != PhaseConnected || s.authResolution != AuthResolved || !s.core.barrierSatisfied() {
@@ -575,6 +577,12 @@ func (s *Session) Step(ev Event) []Effect {
 
 	case EvSetAuthFetcher:
 		eff = append(eff, s.handleSetAuthFetcher()...)
+
+	case EvRefreshAuth:
+		eff = append(eff, s.handleRefreshAuth()...)
+
+	case EvReconnect:
+		eff = append(eff, s.handleReconnect(e.Reason)...)
 
 	case EvSubscribe:
 		eff = append(eff, s.handleSubscribe(e)...)
@@ -644,14 +652,14 @@ func (s *Session) appendQueryModification(msg protocol.ModifyQuerySetMessage) {
 
 func (s *Session) handleSubscribe(e EvSubscribe) []Effect {
 	allowCache := s.phase == PhaseConnected && (s.authResolution == AuthResolved || s.authResolution == AuthRetrying)
-	subID, cached, msg, err := s.core.subscribe(e.UdfPath, e.Args, s.phase == PhaseConnected, allowCache, s.authEpoch)
+	subID, cached, cachedTS, msg, err := s.core.subscribe(e.UdfPath, e.Args, s.phase == PhaseConnected, allowCache, s.authEpoch)
 	if err != nil {
 		return []Effect{EffLog{Level: "error", Message: "subscribe query token error", ErrType: fmt.Sprintf("%T", err)}}
 	}
 	if msg != nil {
 		s.appendQueryModification(*msg)
 	}
-	return []Effect{EffSubscribeCreated{SubscriberID: subID, Cached: cached}}
+	return []Effect{EffSubscribeCreated{SubscriberID: subID, Cached: cached, CachedTS: cachedTS}}
 }
 
 func (s *Session) handleCancelWaiter(waiterID uint64) []Effect {
@@ -678,6 +686,8 @@ func (s *Session) handleSetAuthStatic(tok protocol.AuthToken) []Effect {
 	var eff []Effect
 	s.authSource = SourceStatic
 	s.desiredStatic = tok.Clone()
+	s.inBandRefreshing = false
+	s.forceNextAuthRefresh = false
 	s.authGen++
 	s.authEpoch++
 	s.authBackoff.Reset()
@@ -714,6 +724,8 @@ func (s *Session) handleSetAuthFetcher() []Effect {
 	var eff []Effect
 	s.authSource = SourceFetcher
 	s.desiredStatic = protocol.NoToken()
+	s.inBandRefreshing = false
+	s.forceNextAuthRefresh = false
 	s.authGen++
 	s.authEpoch++
 	s.authBackoff.Reset()
@@ -749,10 +761,103 @@ func (s *Session) handleSetAuthFetcher() []Effect {
 	return eff
 }
 
+func (s *Session) handleRefreshAuth() []Effect {
+	if s.phase == PhaseClosed || s.authSource != SourceFetcher {
+		return nil
+	}
+	switch s.phase {
+	case PhaseDialing, PhaseDraining, PhaseBackoff:
+		s.forceNextAuthRefresh = true
+		return nil
+
+	case PhaseHandshaking:
+		s.forceNextAuthRefresh = false
+		s.authGen++
+		return []Effect{
+			EffArmTimer{Kind: TimerAuthFetch, ConnID: s.connID, Gen: s.authGen, Delay: s.cfg.AuthFetchTimeout},
+			EffStartAuthFetch{ConnID: s.connID, AuthGen: s.authGen, ForceRefresh: true},
+		}
+
+	case PhaseConnected:
+		s.forceNextAuthRefresh = false
+		s.authGen++
+		if s.authResolution == AuthResolved {
+			s.inBandRefreshing = true
+			return []Effect{
+				EffArmTimer{Kind: TimerAuthFetch, ConnID: s.connID, Gen: s.authGen, Delay: s.cfg.AuthFetchTimeout},
+				EffStartAuthFetch{ConnID: s.connID, AuthGen: s.authGen, ForceRefresh: true},
+			}
+		}
+		return []Effect{
+			EffStopTimer{Kind: TimerAuthRetry},
+			EffArmTimer{Kind: TimerAuthFetch, ConnID: s.connID, Gen: s.authGen, Delay: s.cfg.AuthFetchTimeout},
+			EffStartAuthFetch{ConnID: s.connID, AuthGen: s.authGen, ForceRefresh: true},
+		}
+	}
+	return nil
+}
+
+func (s *Session) handleReconnect(reason string) []Effect {
+	if s.phase == PhaseClosed {
+		return nil
+	}
+	if reason == "" {
+		reason = "Reconnect"
+	}
+	switch s.phase {
+	case PhaseDialing:
+		oldConnID := s.connID
+		s.lastCloseReason = reason
+		s.cfg.Backoff.Reset()
+		eff := []Effect{
+			EffStopTimer{Kind: TimerDial},
+			EffCancelConn{ConnID: oldConnID},
+		}
+		return append(eff, s.startImmediateDial()...)
+
+	case PhaseHandshaking, PhaseConnected:
+		s.immediateReconnect = true
+		s.cfg.Backoff.Reset()
+		return s.enterDraining(reason)
+
+	case PhaseDraining:
+		s.immediateReconnect = true
+		s.lastCloseReason = reason
+		s.cfg.Backoff.Reset()
+		return nil
+
+	case PhaseBackoff:
+		s.lastCloseReason = reason
+		s.cfg.Backoff.Reset()
+		eff := []Effect{EffStopTimer{Kind: TimerBackoff}}
+		return append(eff, s.startImmediateDial()...)
+	}
+	return nil
+}
+
+func (s *Session) startImmediateDial() []Effect {
+	s.connID++
+	s.connectionCount++
+	s.phase = PhaseDialing
+	return []Effect{
+		EffArmTimer{Kind: TimerDial, ConnID: s.connID, Delay: s.cfg.DialTimeout},
+		EffStartDial{
+			ConnID:          s.connID,
+			SessionID:       s.sessionID,
+			ConnectionCount: s.connectionCount,
+			LastCloseReason: s.lastCloseReason,
+			MaxObservedTS:   s.core.MaxObservedTimestamp(),
+		},
+	}
+}
+
 func (s *Session) handleAuthOutcome(success bool, tok protocol.AuthToken, errType string) []Effect {
+	wasInBand := s.inBandRefreshing
+	s.inBandRefreshing = false
+
 	var eff []Effect
 	if success && tok.IsValid() {
-		if s.authResolution == AuthRetrying {
+		if !wasInBand && s.authResolution == AuthRetrying {
 			// Clear any anonymous-phase query cache on recovery without splitting the active fetcher's authEpoch.
 			s.core.clearLatestResults()
 		}
@@ -763,6 +868,10 @@ func (s *Session) handleAuthOutcome(success bool, tok protocol.AuthToken, errTyp
 
 		if s.phase == PhaseHandshaking {
 			eff = append(eff, s.replayAndEnterConnected(tok, AuthResolved)...)
+		} else if wasInBand && s.authResolution == AuthResolved {
+			// Same-identity in-band refresh keeps cache, barrier-clean queries, and in-flight requests intact.
+			s.enqueueAuthenticate(tok)
+			eff = append(eff, s.emitConnEvent(PublicConnected, newAuthState)...)
 		} else {
 			eff = append(eff, s.resolveAuthFence(tok)...)
 			s.authResolution = AuthResolved
@@ -863,10 +972,10 @@ func (s *Session) resolveAuthFence(tok protocol.AuthToken) []Effect {
 	delta := s.core.publishRemoteForPending(s.authEpoch)
 	var eff []Effect
 	for _, u := range delta.subUpdates {
-		eff = append(eff, EffNotifySubscriber{SubscriberID: u.subID, Outcome: u.outcome})
+		eff = append(eff, EffNotifySubscriber{SubscriberID: u.subID, Outcome: u.outcome, TS: u.ts})
 	}
 	if len(delta.subUpdates) > 0 || len(delta.snapshot) > 0 {
-		eff = append(eff, EffNotifyWatchAll{Snapshot: delta.snapshot})
+		eff = append(eff, EffNotifyWatchAll{Snapshot: delta.snapshot, TS: delta.ts})
 	}
 	return eff
 }
@@ -1107,9 +1216,9 @@ func (s *Session) handleServerMessage(msg protocol.ServerMessage) []Effect {
 		if delta.crossed {
 			s.consecutiveAuthErrors = 0
 			for _, u := range delta.subUpdates {
-				eff = append(eff, EffNotifySubscriber{SubscriberID: u.subID, Outcome: u.outcome})
+				eff = append(eff, EffNotifySubscriber{SubscriberID: u.subID, Outcome: u.outcome, TS: u.ts})
 			}
-			eff = append(eff, EffNotifyWatchAll{Snapshot: delta.snapshot})
+			eff = append(eff, EffNotifyWatchAll{Snapshot: delta.snapshot, TS: delta.ts})
 			for _, c := range delta.completed {
 				eff = append(eff, s.notifyIfActive(c.waiterID, c.outcome)...)
 			}
@@ -1176,6 +1285,7 @@ func (s *Session) enterDraining(reason string) []Effect {
 	}
 	s.phase = PhaseDraining
 	s.authResolution = AuthResolved
+	s.inBandRefreshing = false
 	var eff []Effect
 	eff = append(eff,
 		EffStopTimer{Kind: TimerAuthFetch},
@@ -1194,6 +1304,11 @@ func (s *Session) maybeFinishDraining() []Effect {
 		return nil
 	}
 	eff := s.onDisconnect()
+	if s.immediateReconnect {
+		s.immediateReconnect = false
+		eff = append(eff, s.startImmediateDial()...)
+		return eff
+	}
 	eff = append(eff, s.enterBackoff()...)
 	return eff
 }
@@ -1258,6 +1373,9 @@ func (s *Session) enterBackoff() []Effect {
 func (s *Session) enterClosed() []Effect {
 	connID := s.connID
 	s.phase = PhaseClosed
+	s.immediateReconnect = false
+	s.inBandRefreshing = false
+	s.forceNextAuthRefresh = false
 	var eff []Effect
 	eff = append(eff,
 		EffStopTimer{Kind: TimerDial},
@@ -1285,7 +1403,7 @@ func (s *Session) notifyIfActive(waiterID uint64, outcome RequestOutcome) []Effe
 }
 
 func (s *Session) isAwaitingAuth() bool {
-	return s.phase == PhaseHandshaking || (s.phase == PhaseConnected && s.authResolution != AuthResolved)
+	return s.phase == PhaseHandshaking || (s.phase == PhaseConnected && (s.authResolution != AuthResolved || s.inBandRefreshing))
 }
 
 func (s *Session) onPumpExited(reason string) []Effect {

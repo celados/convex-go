@@ -174,10 +174,12 @@ type mailbox[T any] struct {
 // Client lifecycle
 func NewClient(deploymentURL string, opts ...Option) (*Client, error)
 func (c *Client) Close() error
+func (c *Client) Reconnect(ctx context.Context) error
 
 // Function execution
 func (c *Client) Query(ctx context.Context, name string, args Args) (Value, error)
 func (c *Client) Mutation(ctx context.Context, name string, args Args) (Value, error)
+func (c *Client) MutationWithTS(ctx context.Context, name string, args Args) (MutationResult, error)
 func (c *Client) Action(ctx context.Context, name string, args Args) (Value, error)
 
 // Reactive subscriptions
@@ -185,7 +187,10 @@ type FunctionResult struct { ... }
 func (r FunctionResult) IsOK() bool
 func (r FunctionResult) Value() Value
 func (r FunctionResult) Err() error
+func (r FunctionResult) TS() uint64
 func (r FunctionResult) Unwrap() (Value, error)
+
+type MutationResult struct { Value Value; TS uint64 }
 
 func (c *Client) Subscribe(ctx context.Context, name string, args Args) (*Subscription, error)
 func (s *Subscription) ID() SubscriberID
@@ -201,6 +206,7 @@ type QueryResults struct { ... }
 func (qr QueryResults) Get(id SubscriberID) (FunctionResult, bool)
 func (qr QueryResults) Len() int
 func (qr QueryResults) IDs() []SubscriberID
+func (qr QueryResults) TS() uint64
 
 // Connection & Auth state observation
 type ConnectionState int
@@ -232,10 +238,12 @@ func (c *Client) SetAuth(ctx context.Context, token string) error      // empty 
 func (c *Client) ClearAuth(ctx context.Context) error
 func (c *Client) SetAdminAuth(ctx context.Context, deployKey string, actingAs *UserIdentity) error
 func (c *Client) SetAuthFetcher(ctx context.Context, fetcher AuthFetcher) error // nil clears auth
+func (c *Client) RefreshAuth(ctx context.Context) error
 
 // Options
 func WithAuth(token AuthToken) Option
 func WithAuthFetcher(fetcher AuthFetcher) Option
+func WithHTTPClient(hc *http.Client) Option
 func WithClientID(clientID string) Option
 func WithLogger(logger *slog.Logger) Option
 func WithMaxMessageBytes(n int64) Option

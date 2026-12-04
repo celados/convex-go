@@ -54,6 +54,7 @@ const (
 type RequestOutcome struct {
 	Kind   RequestFailureKind
 	Result FunctionOutcome
+	TS     protocol.Timestamp
 }
 
 // RequestType distinguishes Mutation vs Action.
@@ -118,6 +119,7 @@ type cachedResult struct {
 	outcome   FunctionOutcome
 	authEpoch uint64
 	idVersion uint32
+	ts        protocol.Timestamp
 }
 
 // Core owns pure Convex protocol state: subscriptions, remote query set,
@@ -200,7 +202,7 @@ func (c *Core) barrierSatisfied() bool {
 		c.remoteVersion.Identity >= c.syncBarrier.Identity
 }
 
-// subscribe adds a subscriber. Returns (subID, cachedIfAllowed, optionalWireMsg, error).
+// subscribe adds a subscriber. Returns (subID, cachedIfAllowed, cachedTS, optionalWireMsg, error).
 // emitWire controls whether a ModifyQuerySet message should be produced (true only in PhaseConnected).
 func (c *Core) subscribe(
 	udfPath protocol.UdfPath,
@@ -208,10 +210,10 @@ func (c *Core) subscribe(
 	emitWire bool,
 	allowCache bool,
 	currentAuthEpoch uint64,
-) (uint64, *FunctionOutcome, *protocol.ModifyQuerySetMessage, error) {
+) (uint64, *FunctionOutcome, protocol.Timestamp, *protocol.ModifyQuerySetMessage, error) {
 	token, err := protocol.BuildQueryToken(udfPath, args)
 	if err != nil {
-		return 0, nil, nil, err
+		return 0, nil, 0, nil, err
 	}
 
 	subID := c.nextSubscriberID
@@ -221,16 +223,18 @@ func (c *Core) subscribe(
 		existing.subscribers[subID] = struct{}{}
 		c.subToQuery[subID] = existing
 		var cached *FunctionOutcome
+		var cachedTS protocol.Timestamp
 		if allowCache && c.barrierSatisfied() {
 			if entry, has := c.latestResults[existing.createdSeq]; has && entry.authEpoch == currentAuthEpoch {
 				cp := entry.outcome
 				cached = &cp
+				cachedTS = entry.ts
 			}
 		}
 		if cached == nil {
 			existing.pendingInitial[subID] = struct{}{}
 		}
-		return subID, cached, nil, nil
+		return subID, cached, cachedTS, nil, nil
 	}
 
 	seq := c.nextCreatedSeq
@@ -268,7 +272,7 @@ func (c *Core) subscribe(
 
 	c.queriesByToken[token] = q
 	c.subToQuery[subID] = q
-	return subID, nil, msg, nil
+	return subID, nil, 0, msg, nil
 }
 
 // unsubscribe removes a subscriber and optionally returns a Remove wire message when emitWire is true
@@ -403,6 +407,7 @@ func (c *Core) buildSnapshot(currentAuthEpoch uint64) map[uint64]FunctionOutcome
 type transitionDelta struct {
 	subUpdates []subUpdate
 	snapshot   map[uint64]FunctionOutcome
+	ts         protocol.Timestamp
 	completed  []completedWaiter
 	logLines   []string
 	crossed    bool
@@ -411,6 +416,7 @@ type transitionDelta struct {
 type subUpdate struct {
 	subID   uint64
 	outcome FunctionOutcome
+	ts      protocol.Timestamp
 }
 
 type completedWaiter struct {
@@ -453,19 +459,20 @@ func (c *Core) applyTransition(tr protocol.TransitionMessage, currentAuthEpoch u
 	}
 	c.syncBarrierActive = false
 
-	updates := c.projectQueryUpdates(currentAuthEpoch, tr.EndVersion.Identity)
+	updates := c.projectQueryUpdates(currentAuthEpoch, tr.EndVersion.Identity, tr.EndVersion.TS)
 	completed := c.finalizeCompletedMutations(tr.EndVersion.TS)
 	snap := c.buildSnapshot(currentAuthEpoch)
 	return transitionDelta{
 		subUpdates: updates,
 		snapshot:   snap,
+		ts:         tr.EndVersion.TS,
 		completed:  completed,
 		logLines:   logs,
 		crossed:    true,
 	}, nil
 }
 
-func (c *Core) projectQueryUpdates(currentAuthEpoch uint64, identityVer uint32) []subUpdate {
+func (c *Core) projectQueryUpdates(currentAuthEpoch uint64, identityVer uint32, ts protocol.Timestamp) []subUpdate {
 	var updates []subUpdate
 	for wireID, q := range c.queriesByWireID {
 		outcome, hasRemote := c.remoteQuerySet[wireID]
@@ -478,15 +485,16 @@ func (c *Core) projectQueryUpdates(currentAuthEpoch uint64, identityVer uint32) 
 			outcome:   outcome,
 			authEpoch: currentAuthEpoch,
 			idVersion: identityVer,
+			ts:        ts,
 		}
 		if changed {
 			for subID := range q.subscribers {
-				updates = append(updates, subUpdate{subID: subID, outcome: outcome})
+				updates = append(updates, subUpdate{subID: subID, outcome: outcome, ts: ts})
 			}
 			clear(q.pendingInitial)
 		} else if len(q.pendingInitial) > 0 {
 			for subID := range q.pendingInitial {
-				updates = append(updates, subUpdate{subID: subID, outcome: outcome})
+				updates = append(updates, subUpdate{subID: subID, outcome: outcome, ts: ts})
 			}
 			clear(q.pendingInitial)
 		}
@@ -508,11 +516,12 @@ func (c *Core) publishRemoteForPending(currentAuthEpoch uint64) transitionDelta 
 		return transitionDelta{}
 	}
 	c.syncBarrierActive = false
-	updates := c.projectQueryUpdates(currentAuthEpoch, c.remoteVersion.Identity)
+	updates := c.projectQueryUpdates(currentAuthEpoch, c.remoteVersion.Identity, c.remoteVersion.TS)
 	snap := c.buildSnapshot(currentAuthEpoch)
 	return transitionDelta{
 		subUpdates: updates,
 		snapshot:   snap,
+		ts:         c.remoteVersion.TS,
 		crossed:    true,
 	}
 }
@@ -527,10 +536,14 @@ func (c *Core) finalizeCompletedMutations(visibleTS protocol.Timestamp) []comple
 			continue
 		}
 		outcome := *req.Outcome
+		ts := visibleTS
+		if req.TS != nil {
+			ts = *req.TS
+		}
 		c.removeRequest(req)
 		done = append(done, completedWaiter{
 			waiterID: req.WaiterID,
-			outcome:  RequestOutcome{Kind: FailFunctionOrOK(outcome), Result: outcome},
+			outcome:  RequestOutcome{Kind: FailFunctionOrOK(outcome), Result: outcome, TS: ts},
 		})
 	}
 	return done
@@ -569,11 +582,15 @@ func (c *Core) handleMutationResponse(mr protocol.MutationResponseMessage) ([]co
 	req.TS = mr.TS
 	req.Status = StatusCompleted
 
+	ts := c.remoteVersion.TS
+	if mr.TS != nil {
+		ts = *mr.TS
+	}
 	if !mr.Success {
 		c.removeRequest(req)
 		return []completedWaiter{{
 			waiterID: req.WaiterID,
-			outcome:  RequestOutcome{Kind: FailFunction, Result: outcome},
+			outcome:  RequestOutcome{Kind: FailFunction, Result: outcome, TS: ts},
 		}}, nil
 	}
 
@@ -582,7 +599,7 @@ func (c *Core) handleMutationResponse(mr protocol.MutationResponseMessage) ([]co
 		c.removeRequest(req)
 		return []completedWaiter{{
 			waiterID: req.WaiterID,
-			outcome:  RequestOutcome{Kind: FailNone, Result: outcome},
+			outcome:  RequestOutcome{Kind: FailNone, Result: outcome, TS: ts},
 		}}, nil
 	}
 	return nil, nil

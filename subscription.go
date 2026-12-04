@@ -41,17 +41,29 @@ func (s *Subscription) Close() error {
 	return nil
 }
 
+// MutationResult holds the return value of a Convex mutation and the commit timestamp observed.
+type MutationResult struct {
+	Value Value
+	TS    uint64
+}
+
 // QueryResults is an immutable consistent snapshot of all active subscribed queries at one server version.
 type QueryResults struct {
 	results map[SubscriberID]FunctionResult
+	ts      uint64
 }
 
-func newQueryResults(m map[SubscriberID]FunctionResult) QueryResults {
+func newQueryResults(m map[SubscriberID]FunctionResult, ts uint64) QueryResults {
 	cp := make(map[SubscriberID]FunctionResult, len(m))
 	for k, v := range m {
 		cp[k] = v
 	}
-	return QueryResults{results: cp}
+	return QueryResults{results: cp, ts: ts}
+}
+
+// TS returns the Convex logical timestamp of this consistent snapshot.
+func (qr QueryResults) TS() uint64 {
+	return qr.ts
 }
 
 // Get looks up the result for id in this snapshot.

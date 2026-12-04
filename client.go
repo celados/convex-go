@@ -316,25 +316,36 @@ func (c *Client) WatchAll(ctx context.Context) (*WatchAllSubscription, error) {
 
 // Mutation executes a Convex mutation, waiting until its writes are visible on a reactive Transition.
 func (c *Client) Mutation(ctx context.Context, name string, args Args) (Value, error) {
-	return c.executeRequest(ctx, csync.RequestMutation, name, args)
+	v, _, err := c.executeRequest(ctx, csync.RequestMutation, name, args)
+	return v, err
+}
+
+// MutationWithTS executes a Convex mutation and returns both its return value and commit timestamp.
+func (c *Client) MutationWithTS(ctx context.Context, name string, args Args) (MutationResult, error) {
+	v, ts, err := c.executeRequest(ctx, csync.RequestMutation, name, args)
+	if err != nil {
+		return MutationResult{}, err
+	}
+	return MutationResult{Value: v, TS: ts}, nil
 }
 
 // Action executes a Convex action at most once.
 func (c *Client) Action(ctx context.Context, name string, args Args) (Value, error) {
-	return c.executeRequest(ctx, csync.RequestAction, name, args)
+	v, _, err := c.executeRequest(ctx, csync.RequestAction, name, args)
+	return v, err
 }
 
-func (c *Client) executeRequest(ctx context.Context, reqType csync.RequestType, name string, args Args) (Value, error) {
+func (c *Client) executeRequest(ctx context.Context, reqType csync.RequestType, name string, args Args) (Value, uint64, error) {
 	if err := ctx.Err(); err != nil {
-		return Value{}, err
+		return Value{}, 0, err
 	}
 	udfPath, err := protocol.ParseUdfPath(name)
 	if err != nil {
-		return Value{}, err
+		return Value{}, 0, err
 	}
 	protoArgs, err := argsToProtocolObject(args)
 	if err != nil {
-		return Value{}, err
+		return Value{}, 0, err
 	}
 
 	cmd := evRequestCmd{
@@ -345,29 +356,33 @@ func (c *Client) executeRequest(ctx context.Context, reqType csync.RequestType, 
 		replyCh:   make(chan csync.RequestOutcome, 1),
 	}
 	if !c.sendEvent(cmd) {
-		return Value{}, ErrClientClosed
+		return Value{}, 0, ErrClientClosed
 	}
 
 	var waiterID uint64
 	select {
 	case waiterID = <-cmd.createdCh:
 	case <-c.loopDone:
-		return Value{}, ErrClientClosed
+		return Value{}, 0, ErrClientClosed
 	}
 
 	if err := ctx.Err(); err != nil {
 		c.sendEvent(csync.EvCancelWaiter{WaiterID: waiterID})
-		return Value{}, err
+		return Value{}, 0, err
 	}
 
 	select {
 	case out := <-cmd.replyCh:
-		return requestOutcomeToValue(out)
+		v, reqErr := requestOutcomeToValue(out)
+		if reqErr != nil {
+			return Value{}, 0, reqErr
+		}
+		return v, uint64(out.TS), nil
 	case <-ctx.Done():
 		c.sendEvent(csync.EvCancelWaiter{WaiterID: waiterID})
-		return Value{}, ctx.Err()
+		return Value{}, 0, ctx.Err()
 	case <-c.loopDone:
-		return Value{}, ErrClientClosed
+		return Value{}, 0, ErrClientClosed
 	}
 }
 
@@ -495,6 +510,30 @@ func (c *Client) SetAuthFetcher(ctx context.Context, fetcher AuthFetcher) error 
 		return c.ClearAuth(ctx)
 	}
 	if !c.sendEvent(evSetAuthFetcherCmd{fetcher: fetcher}) {
+		return ErrClientClosed
+	}
+	return nil
+}
+
+// RefreshAuth triggers a dynamic AuthFetcher call with forceRefresh=true and re-authenticates
+// on the active connection without advancing authEpoch, clearing query caches, or aborting in-flight requests.
+func (c *Client) RefreshAuth(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !c.sendEvent(csync.EvRefreshAuth{}) {
+		return ErrClientClosed
+	}
+	return nil
+}
+
+// Reconnect immediately drains any active or connecting WebSocket and dials a fresh connection
+// without waiting for exponential backoff.
+func (c *Client) Reconnect(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !c.sendEvent(csync.EvReconnect{Reason: "Reconnect"}) {
 		return ErrClientClosed
 	}
 	return nil
@@ -650,7 +689,7 @@ func (c *Client) handleLoopEvent(ev any) bool {
 				subID = SubscriberID(sc.SubscriberID)
 				c.subs[subID] = e.box
 				if sc.Cached != nil {
-					e.box.Publish(functionOutcomeToResult(*sc.Cached))
+					e.box.Publish(functionOutcomeToResult(*sc.Cached, uint64(sc.CachedTS)))
 				}
 			}
 		}
@@ -661,8 +700,8 @@ func (c *Client) handleLoopEvent(ev any) bool {
 		id := c.nextWatchID
 		c.nextWatchID++
 		c.watchAlls[id] = e.box
-		if snap, ok := c.session.Snapshot(); ok && len(snap) > 0 {
-			e.box.Publish(convertSnapshot(snap))
+		if snap, ts, ok := c.session.Snapshot(); ok && len(snap) > 0 {
+			e.box.Publish(convertSnapshot(snap, uint64(ts)))
 		}
 		e.replyCh <- id
 		return false
@@ -762,11 +801,11 @@ func (c *Client) runEffects(effects []csync.Effect) bool {
 
 		case csync.EffNotifySubscriber:
 			if box, ok := c.subs[SubscriberID(x.SubscriberID)]; ok {
-				box.Publish(functionOutcomeToResult(x.Outcome))
+				box.Publish(functionOutcomeToResult(x.Outcome, uint64(x.TS)))
 			}
 
 		case csync.EffNotifyWatchAll:
-			qr := convertSnapshot(x.Snapshot)
+			qr := convertSnapshot(x.Snapshot, uint64(x.TS))
 			for _, box := range c.watchAlls {
 				box.Publish(qr)
 			}
@@ -984,25 +1023,25 @@ func (c *Client) cleanupOnLoopExit() {
 	}
 }
 
-func convertSnapshot(snap map[uint64]csync.FunctionOutcome) QueryResults {
+func convertSnapshot(snap map[uint64]csync.FunctionOutcome, ts uint64) QueryResults {
 	out := make(map[SubscriberID]FunctionResult, len(snap))
 	for k, v := range snap {
-		out[SubscriberID(k)] = functionOutcomeToResult(v)
+		out[SubscriberID(k)] = functionOutcomeToResult(v, ts)
 	}
-	return newQueryResults(out)
+	return newQueryResults(out, ts)
 }
 
-func functionOutcomeToResult(o csync.FunctionOutcome) FunctionResult {
+func functionOutcomeToResult(o csync.FunctionOutcome, ts uint64) FunctionResult {
 	if o.IsOK {
-		return NewValueResult(Value{raw: o.Value})
+		return NewValueResult(Value{raw: o.Value}).withTS(ts)
 	}
 	if o.ErrorData.Present {
 		return NewErrorResult(&ConvexError{
 			Message: o.ErrMsg,
 			Data:    Value{raw: o.ErrorData.Value},
-		})
+		}).withTS(ts)
 	}
-	return NewErrorResult(&FunctionError{Message: o.ErrMsg})
+	return NewErrorResult(&FunctionError{Message: o.ErrMsg}).withTS(ts)
 }
 
 func requestOutcomeToValue(out csync.RequestOutcome) (Value, error) {
@@ -1010,7 +1049,7 @@ func requestOutcomeToValue(out csync.RequestOutcome) (Value, error) {
 	case csync.FailNone:
 		return Value{raw: out.Result.Value}, nil
 	case csync.FailFunction:
-		return Value{}, functionOutcomeToResult(out.Result).Err()
+		return Value{}, functionOutcomeToResult(out.Result, uint64(out.TS)).Err()
 	case csync.FailActionInFlight:
 		return Value{}, &FunctionError{Message: "connection lost while action was in flight"}
 	case csync.FailAuthChanged:
