@@ -8,10 +8,9 @@
 - Enforce `connID` & `writeCh` discipline: allocate `connID` at dial spawn (never at drain completion), hand frames over unbuffered `writeCh` (setting sticky `everAttempted = true` at handoff), and call `OnDisconnect` / `EffCloseStaleConn` cleanly when dialing fails, times out, or drains.
 - Never encode or decode Convex wire frames or `Value` payloads with plain `encoding/json` struct/map defaults alone: `Int64` (`$integer`), `Bytes` (`$bytes`), special `Float64` (`$float` for `-0.0`, `NaN`, `+Inf`, `-Inf`), 3-state `errorData`, little-endian base64 `u64` timestamps, `Transition.serverTs` (`int64`), and Admin `acting_as` have strict wire rules.
 - Enforce transport limits and contexts: `internal/transport` MUST call `conn.SetReadLimit(cfg.MaxMessageBytes)` (default `64 << 20`) right after dial, and `ReadMessage`/`WriteMessage` MUST ONLY receive `connCtx` (never per-frame timeout contexts).
-- Never hand-write dependency versions in `go.mod`; always use `go get <pkg>`.
 - Keep runtime third-party dependencies minimal: only `github.com/coder/websocket` is permitted as an external runtime dependency (generate UUIDv4 with stdlib `crypto/rand`).
 - Redact all authentication credentials: never log or format `AuthFetcher` error strings (`err.Error()`) or panic values (log only fixed diagnostics and error type `%T`); `AuthToken`, `Authenticate`, `ClientMessage`, and `outboundFrame` MUST implement credential-redacting `String()`, `GoString()`, and `slog.LogValuer`. Only raw TLS WebSocket payloads may contain credentials.
-- Do not write Markdown tables in `AGENTS.md` or `docs/*.md` (use flat lists or fenced code blocks); all files under `docs/` must start with valid OKF YAML frontmatter.
+- Do not write Markdown tables in `AGENTS.md` or `docs/*.md` (use flat lists or fenced code blocks).
 
 ## Verification Gates
 
